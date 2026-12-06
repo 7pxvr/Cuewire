@@ -10,8 +10,10 @@
 #include <QEventLoop>
 #include <QKeySequence>
 #include <QList>
+#include <QMetaObject>
 #include <QObject>
 #include <QString>
+#include <QThread>
 #include <QTimer>
 #include <Qt>
 #include <QVariantMap>
@@ -31,6 +33,7 @@
 #include <core/global/globals.hpp>
 #include <cstdlib>
 #include <fancy.hpp>
+#include <helper/misc/misc.hpp>
 #include <map>
 #include <memory>
 #include <optional>
@@ -70,15 +73,6 @@ namespace Objects
 {
     Display *display;
 
-    static bool isWaylandSession()
-    {
-        const auto *waylandDisplay = std::getenv("WAYLAND_DISPLAY"); // NOLINT
-        const auto *sessionType = std::getenv("XDG_SESSION_TYPE");   // NOLINT
-
-        return (waylandDisplay && std::string(waylandDisplay).length() > 0) ||
-               (sessionType && std::string(sessionType) == "wayland");
-    }
-
     constexpr auto portalService = "org.freedesktop.portal.Desktop";
     constexpr auto portalPath = "/org/freedesktop/portal/desktop";
     constexpr auto globalShortcutsInterface = "org.freedesktop.portal.GlobalShortcuts";
@@ -92,25 +86,60 @@ namespace Objects
         bool completed = false;
         std::uint32_t responseCode = 1;
         QVariantMap responseResults;
+        QString connectedPath;
         QEventLoop loop;
 
+        void disconnectCurrent()
+        {
+            if (!connectedPath.isEmpty())
+            {
+                QDBusConnection::sessionBus().disconnect(portalService, connectedPath, requestInterface,
+                                                         QStringLiteral("Response"), this,
+                                                         SLOT(onResponse(uint, QVariantMap)));
+                connectedPath.clear();
+            }
+        }
+
       public:
+        ~PortalResponseWaiter() override
+        {
+            disconnectCurrent();
+        }
+
+        bool prepare(const QString &expectedRequestPath)
+        {
+            disconnectCurrent();
+            completed = false;
+            responseCode = 1;
+            responseResults.clear();
+
+            if (QDBusConnection::sessionBus().connect(portalService, expectedRequestPath, requestInterface,
+                                                      QStringLiteral("Response"), this,
+                                                      SLOT(onResponse(uint, QVariantMap))))
+            {
+                connectedPath = expectedRequestPath;
+                return true;
+            }
+            return false;
+        }
+
         std::optional<QVariantMap> wait(const QDBusObjectPath &requestPath, int timeoutMs = 120000)
         {
-            const auto connected = QDBusConnection::sessionBus().connect(
-                portalService, requestPath.path(), requestInterface, QStringLiteral("Response"), this,
-                SLOT(onResponse(uint, QVariantMap)));
-            if (!connected)
+            if (requestPath.path() != connectedPath)
             {
-                return std::nullopt;
+                if (!prepare(requestPath.path()))
+                {
+                    return std::nullopt;
+                }
             }
 
-            QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
-            loop.exec();
+            if (!completed)
+            {
+                QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
 
-            QDBusConnection::sessionBus().disconnect(portalService, requestPath.path(), requestInterface,
-                                                     QStringLiteral("Response"), this,
-                                                     SLOT(onResponse(uint, QVariantMap)));
+            disconnectCurrent();
             if (!completed || responseCode != 0)
             {
                 return std::nullopt;
@@ -272,11 +301,24 @@ namespace Objects
         std::map<QString, std::vector<int>> actionKeys;
         std::string lastSignature;
         bool activationConnected = false;
+        bool refreshing = false;
+        bool pendingRefresh = false;
 
         static QString makeToken(const QString &prefix)
         {
             static std::uint32_t counter = 0;
             return prefix + QString::number(++counter);
+        }
+
+        static QString expectedRequestPath(const QString &token)
+        {
+            auto sender = QDBusConnection::sessionBus().baseService();
+            if (sender.startsWith(QLatin1Char(':')))
+            {
+                sender.remove(0, 1);
+            }
+            sender.replace(QLatin1Char('.'), QLatin1Char('_'));
+            return QStringLiteral("/org/freedesktop/portal/desktop/request/") + sender + QLatin1Char('/') + token;
         }
 
         static bool portalAvailable()
@@ -292,8 +334,12 @@ namespace Objects
                 return;
             }
 
-            QDBusInterface session(portalService, sessionHandle.path(), sessionInterface, QDBusConnection::sessionBus());
-            session.call(QStringLiteral("Close"));
+            if (QDBusConnection::sessionBus().isConnected())
+            {
+                QDBusInterface session(portalService, sessionHandle.path(), sessionInterface,
+                                       QDBusConnection::sessionBus());
+                session.call(QStringLiteral("Close"));
+            }
             sessionHandle = {};
             actionKeys.clear();
         }
@@ -301,9 +347,13 @@ namespace Objects
         std::optional<QDBusObjectPath> createSession()
         {
             QDBusInterface portal(portalService, portalPath, globalShortcutsInterface, QDBusConnection::sessionBus());
+            const auto handleToken = makeToken(QStringLiteral("soundux_create_"));
             QVariantMap options;
-            options.insert(QStringLiteral("handle_token"), makeToken(QStringLiteral("soundux_create_")));
+            options.insert(QStringLiteral("handle_token"), handleToken);
             options.insert(QStringLiteral("session_handle_token"), makeToken(QStringLiteral("soundux_session_")));
+
+            PortalResponseWaiter waiter;
+            waiter.prepare(expectedRequestPath(handleToken));
 
             QDBusReply<QDBusObjectPath> reply = portal.call(QStringLiteral("CreateSession"), options);
             if (!reply.isValid())
@@ -314,7 +364,6 @@ namespace Objects
                 return std::nullopt;
             }
 
-            PortalResponseWaiter waiter;
             auto result = waiter.wait(reply.value());
             if (!result)
             {
@@ -337,8 +386,12 @@ namespace Objects
         bool bindShortcuts(const PortalShortcutList &shortcuts)
         {
             QDBusInterface portal(portalService, portalPath, globalShortcutsInterface, QDBusConnection::sessionBus());
+            const auto handleToken = makeToken(QStringLiteral("soundux_bind_"));
             QVariantMap options;
-            options.insert(QStringLiteral("handle_token"), makeToken(QStringLiteral("soundux_bind_")));
+            options.insert(QStringLiteral("handle_token"), handleToken);
+
+            PortalResponseWaiter waiter;
+            waiter.prepare(expectedRequestPath(handleToken));
 
             QDBusReply<QDBusObjectPath> reply =
                 portal.call(QStringLiteral("BindShortcuts"), QVariant::fromValue(sessionHandle),
@@ -351,7 +404,6 @@ namespace Objects
                 return false;
             }
 
-            PortalResponseWaiter waiter;
             if (!waiter.wait(reply.value()))
             {
                 Fancy::fancy.logTime().warning()
@@ -391,79 +443,110 @@ namespace Objects
 
         void refresh()
         {
-            if (!isWaylandSession() || !QCoreApplication::instance() || !portalAvailable())
+            if (!Helpers::isWaylandSession() || !QCoreApplication::instance() || !portalAvailable())
             {
                 return;
             }
 
-            PortalShortcutList shortcuts;
-            std::map<QString, std::vector<int>> newActionKeys;
-            std::string signature;
+            if (refreshing)
+            {
+                pendingRefresh = true;
+                return;
+            }
 
-            auto addShortcut = [&](const QString &id, const std::string &description, const std::vector<int> &keys) {
-                if (keys.empty())
+            refreshing = true;
+            do
+            {
+                pendingRefresh = false;
+
+                PortalShortcutList shortcuts;
+                std::map<QString, std::vector<int>> newActionKeys;
+                std::string signature;
+
+                auto addShortcut = [&](const QString &id, const std::string &description,
+                                       const std::vector<int> &keys) {
+                    if (keys.empty())
+                    {
+                        return;
+                    }
+
+                    QVariantMap properties;
+                    properties.insert(QStringLiteral("description"), QString::fromStdString(description));
+                    if (auto trigger = getPortalTrigger(keys))
+                    {
+                        properties.insert(QStringLiteral("preferred_trigger"), QString::fromStdString(*trigger));
+                        signature += id.toStdString() + ":" + *trigger + ";";
+                    }
+                    else
+                    {
+                        signature += id.toStdString() + ":;";
+                    }
+
+                    shortcuts.emplace_back(id, properties);
+                    newActionKeys.emplace(id, keys);
+                };
+
+                addShortcut(QStringLiteral("stop"), "Stop all sounds", Globals::gSettings.stopHotkey);
+
                 {
-                    return;
+                    auto scopedSounds = Globals::gSounds.scoped();
+                    for (const auto &[id, soundRef] : *scopedSounds)
+                    {
+                        const auto &sound = soundRef.get();
+                        addShortcut(QStringLiteral("sound_") + QString::number(id), "Play " + sound.name,
+                                    sound.hotkeys);
+                    }
                 }
 
-                QVariantMap properties;
-                properties.insert(QStringLiteral("description"), QString::fromStdString(description));
-                if (auto trigger = getPortalTrigger(keys))
+                if (signature == lastSignature)
                 {
-                    properties.insert(QStringLiteral("preferred_trigger"), QString::fromStdString(*trigger));
-                    signature += id.toStdString() + ":" + *trigger + ";";
+                    continue;
+                }
+
+                if (shortcuts.empty())
+                {
+                    closeSession();
+                    lastSignature = signature;
+                    continue;
+                }
+
+                const bool reusedSession = !sessionHandle.path().isEmpty();
+                if (!reusedSession)
+                {
+                    auto session = createSession();
+                    if (!session)
+                    {
+                        continue;
+                    }
+                    sessionHandle = *session;
+                    ensureActivationSignal();
+                }
+
+                bool bound = bindShortcuts(shortcuts);
+                if (!bound && reusedSession)
+                {
+                    closeSession();
+                    if (auto session = createSession())
+                    {
+                        sessionHandle = *session;
+                        ensureActivationSignal();
+                        bound = bindShortcuts(shortcuts);
+                    }
+                }
+
+                if (bound)
+                {
+                    actionKeys = std::move(newActionKeys);
+                    lastSignature = signature;
+                    Fancy::fancy.logTime().success()
+                        << "Registered " << shortcuts.size() << " Wayland global shortcut action(s)" << std::endl;
                 }
                 else
                 {
-                    signature += id.toStdString() + ":;";
+                    closeSession();
                 }
-
-                shortcuts.emplace_back(id, properties);
-                newActionKeys.emplace(id, keys);
-            };
-
-            addShortcut(QStringLiteral("stop"), "Stop all sounds", Globals::gSettings.stopHotkey);
-
-            auto scopedSounds = Globals::gSounds.scoped();
-            for (const auto &[id, soundRef] : *scopedSounds)
-            {
-                const auto &sound = soundRef.get();
-                addShortcut(QStringLiteral("sound_") + QString::number(id), "Play " + sound.name, sound.hotkeys);
-            }
-
-            if (signature == lastSignature)
-            {
-                return;
-            }
-
-            closeSession();
-
-            if (shortcuts.empty())
-            {
-                lastSignature = signature;
-                return;
-            }
-
-            auto session = createSession();
-            if (!session)
-            {
-                return;
-            }
-
-            sessionHandle = *session;
-            actionKeys = std::move(newActionKeys);
-            ensureActivationSignal();
-
-            if (bindShortcuts(shortcuts))
-            {
-                lastSignature = signature;
-                Fancy::fancy.logTime().success()
-                    << "Registered " << shortcuts.size() << " Wayland global shortcut action(s)" << std::endl;
-            }
-            else
-            {
-                closeSession();
-            }
+            } while (pendingRefresh);
+            refreshing = false;
         }
 
       public slots:
@@ -557,7 +640,7 @@ namespace Objects
 
     void Hotkeys::listen()
     {
-        if (isWaylandSession())
+        if (Helpers::isWaylandSession())
         {
             Fancy::fancy.logTime().message()
                 << "Wayland session detected - X11 global hotkeys are disabled" << std::endl;
@@ -644,7 +727,7 @@ namespace Objects
     {
         if (!display)
         {
-            if (isWaylandSession())
+            if (Helpers::isWaylandSession())
             {
                 return getQtKeyName(key);
             }
@@ -711,8 +794,16 @@ namespace Objects
 
     void Hotkeys::refreshWaylandGlobalShortcuts()
     {
-        if (!isWaylandSession() || !QCoreApplication::instance())
+        auto *app = QCoreApplication::instance();
+        if (!Helpers::isWaylandSession() || !app)
         {
+            return;
+        }
+
+        if (QThread::currentThread() != app->thread())
+        {
+            QMetaObject::invokeMethod(
+                app, [this] { refreshWaylandGlobalShortcuts(); }, Qt::QueuedConnection);
             return;
         }
 
