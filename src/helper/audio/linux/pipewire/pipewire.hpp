@@ -1,6 +1,7 @@
 #if defined(__linux__)
 #include "../backend.hpp"
 #include <map>
+#include <mutex>
 #include <optional>
 #include <var_guard.hpp>
 #include <vector>
@@ -85,6 +86,7 @@ namespace Soundux
             spa_hook metadataListener;
             pw_metadata_events metadataEvents;
             bool usingSounduxAsDefaultSource = false;
+            bool graphChanged = false;
 
           private:
             sxl::var_guard<std::map<std::uint32_t, Node>> nodes;
@@ -95,7 +97,8 @@ namespace Soundux
             void onCoreInfo(const pw_core_info *);
 
           private:
-            std::map<std::string, std::vector<std::uint32_t>> soundInputLinks;
+            std::recursive_mutex pipewireMutex;
+            std::map<std::string, std::map<std::uint32_t, std::uint32_t>> soundInputLinks;
             std::map<std::string, std::vector<std::uint32_t>> passthroughLinks;
 
           private:
@@ -134,6 +137,9 @@ namespace Soundux
 
             std::vector<std::shared_ptr<PlaybackApp>> getPlaybackApps() override;
             std::vector<std::shared_ptr<RecordingApp>> getRecordingApps() override;
+
+            int getEventFd() const override;
+            bool processEvents() override;
         };
     } // namespace Objects
 } // namespace Soundux

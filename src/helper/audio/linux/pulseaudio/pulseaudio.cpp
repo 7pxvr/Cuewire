@@ -12,41 +12,6 @@
 
 namespace Soundux::Objects
 {
-    static std::string formatAppName(std::uint32_t pid, const char *appName, const char *binary,
-                                     const char *mediaName = nullptr, const std::vector<std::string> &identifiers = {})
-    {
-        std::string app = appName ? appName : "";
-        std::string bin = binary ? binary : "";
-        std::string media = mediaName ? mediaName : "";
-        auto displayName = app.empty() ? bin : app;
-        if (auto resolvedName = LinuxAudioAppName::resolve(pid, bin, identifiers))
-        {
-            displayName = *resolvedName;
-        }
-        if (!media.empty() && media != displayName)
-        {
-            const auto lowerMediaName = LinuxAudioAppName::lower(media);
-            if (lowerMediaName.find("recordstream") == std::string::npos &&
-                lowerMediaName.find("electron") == std::string::npos)
-            {
-                displayName = media;
-            }
-        }
-
-        if (!bin.empty() && !displayName.empty() && bin != displayName)
-        {
-            auto lowerBinary = LinuxAudioAppName::lower(bin);
-            auto lowerDisplay = LinuxAudioAppName::lower(displayName);
-
-            if (lowerDisplay.find(lowerBinary) == std::string::npos)
-            {
-                return displayName + " (" + bin + ")";
-            }
-        }
-
-        return displayName;
-    }
-
     static std::vector<std::string> appIdentifiers(pa_proplist *proplist)
     {
         std::vector<std::string> identifiers;
@@ -313,9 +278,11 @@ namespace Soundux::Objects
                     auto *binary = PulseApi::proplist_gets(info->proplist, "application.process.binary");
                     app.pid = std::stoi(PulseApi::proplist_gets(info->proplist, "application.process.id"));
                     auto identifiers = appIdentifiers(info->proplist);
-                    app.name =
-                        formatAppName(app.pid, PulseApi::proplist_gets(info->proplist, "application.name"), binary,
-                                      PulseApi::proplist_gets(info->proplist, "media.name"), identifiers);
+                    auto *appNameProp = PulseApi::proplist_gets(info->proplist, "application.name");
+                    auto *mediaNameProp = PulseApi::proplist_gets(info->proplist, "media.name");
+                    app.name = LinuxAudioAppName::formatDisplayName(
+                        app.pid, appNameProp ? appNameProp : "", binary ? binary : "",
+                        mediaNameProp ? mediaNameProp : "", identifiers);
                     app.application = LinuxAudioAppName::identity(app.pid, binary ? binary : "", identifiers)
                                           .value_or(binary ? binary : app.name);
                     reinterpret_cast<decltype(rtn) *>(userData)->emplace_back(std::make_shared<PulsePlaybackApp>(app));
@@ -346,9 +313,11 @@ namespace Soundux::Objects
                     auto *binary = PulseApi::proplist_gets(info->proplist, "application.process.binary");
                     app.pid = std::stoi(PulseApi::proplist_gets(info->proplist, "application.process.id"));
                     auto identifiers = appIdentifiers(info->proplist);
-                    app.name =
-                        formatAppName(app.pid, PulseApi::proplist_gets(info->proplist, "application.name"), binary,
-                                      PulseApi::proplist_gets(info->proplist, "media.name"), identifiers);
+                    auto *appNameProp = PulseApi::proplist_gets(info->proplist, "application.name");
+                    auto *mediaNameProp = PulseApi::proplist_gets(info->proplist, "media.name");
+                    app.name = LinuxAudioAppName::formatDisplayName(
+                        app.pid, appNameProp ? appNameProp : "", binary ? binary : "",
+                        mediaNameProp ? mediaNameProp : "", identifiers);
                     app.application = LinuxAudioAppName::identity(app.pid, binary ? binary : "", identifiers)
                                           .value_or(binary ? binary : app.name);
                     reinterpret_cast<decltype(rtn) *>(userData)->emplace_back(std::make_shared<PulseRecordingApp>(app));

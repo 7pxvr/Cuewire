@@ -135,59 +135,177 @@ namespace Soundux::Objects::LinuxAudioAppName
         return identifier;
     }
 
-    inline std::optional<std::string> desktopNameFor(const std::string &identifier)
+    struct DesktopEntry
     {
-        if (identifier.empty())
-        {
-            return std::nullopt;
-        }
+        std::string stem;
+        std::string shortStem;
+        std::string name;
+        std::string icon;
+        std::string startupWmClass;
+        std::string execBinary;
+    };
 
-        std::vector<std::filesystem::path> roots = {"/usr/share/applications",
-                                                    "/var/lib/flatpak/exports/share/applications"};
-        if (const auto *home = std::getenv("HOME"); home)
+    inline std::string extractExecBinary(const std::string &execValue)
+    {
+        std::istringstream tokens(execValue);
+        std::string token;
+        while (tokens >> token)
         {
-            roots.emplace_back(std::filesystem::path(home) / ".local/share/applications");
-        }
-
-        const auto needle = lower(identifier);
-        std::error_code ec;
-        for (const auto &root : roots)
-        {
-            if (!std::filesystem::is_directory(root, ec))
+            if (token == "env" || token.find('=') != std::string::npos)
             {
                 continue;
             }
-
-            for (const auto &entry : std::filesystem::directory_iterator(root, ec))
+            if (!token.empty() && (token.front() == '"' || token.front() == '\''))
             {
-                if (!entry.is_regular_file(ec) || entry.path().extension() != ".desktop")
+                token.erase(token.begin());
+            }
+            if (!token.empty() && (token.back() == '"' || token.back() == '\''))
+            {
+                token.pop_back();
+            }
+            return lower(std::filesystem::path(token).stem().string());
+        }
+        return "";
+    }
+
+    inline const std::vector<DesktopEntry> &desktopEntries()
+    {
+        static const std::vector<DesktopEntry> entries = [] {
+            std::vector<DesktopEntry> result;
+            std::vector<std::filesystem::path> roots = {"/usr/share/applications",
+                                                        "/var/lib/flatpak/exports/share/applications"};
+            if (const auto *home = std::getenv("HOME"); home && *home != '\0')
+            {
+                roots.emplace_back(std::filesystem::path(home) / ".local/share/applications");
+                roots.emplace_back(std::filesystem::path(home) / ".local/share/flatpak/exports/share/applications");
+            }
+
+            std::error_code ec;
+            for (const auto &root : roots)
+            {
+                if (!std::filesystem::is_directory(root, ec))
                 {
                     continue;
                 }
 
-                auto content = readFile(entry.path());
-                auto searchable = lower(entry.path().filename().string() + "\n" + content);
-                if (searchable.find(needle) == std::string::npos)
+                for (const auto &entry : std::filesystem::directory_iterator(root, ec))
                 {
-                    continue;
-                }
-
-                std::istringstream lines(content);
-                std::string line;
-                while (std::getline(lines, line))
-                {
-                    if (line.rfind("Name=", 0) == 0)
+                    if (!entry.is_regular_file(ec) || entry.path().extension() != ".desktop")
                     {
-                        auto name = trim(line.substr(5));
-                        if (!name.empty())
+                        continue;
+                    }
+
+                    auto content = readFile(entry.path());
+                    if (content.empty())
+                    {
+                        continue;
+                    }
+
+                    DesktopEntry parsed;
+                    parsed.stem = lower(entry.path().stem().string());
+                    if (const auto dot = parsed.stem.find_last_of('.'); dot != std::string::npos)
+                    {
+                        parsed.shortStem = parsed.stem.substr(dot + 1);
+                    }
+                    else
+                    {
+                        parsed.shortStem = parsed.stem;
+                    }
+
+                    bool inDesktopEntrySection = false;
+                    std::istringstream lines(content);
+                    std::string line;
+                    while (std::getline(lines, line))
+                    {
+                        auto trimmed = trim(line);
+                        if (trimmed.empty() || trimmed.front() == '#')
                         {
-                            return name;
+                            continue;
                         }
+                        if (trimmed.front() == '[')
+                        {
+                            inDesktopEntrySection = (trimmed == "[Desktop Entry]");
+                            continue;
+                        }
+                        if (!inDesktopEntrySection)
+                        {
+                            continue;
+                        }
+
+                        if (parsed.name.empty() && trimmed.rfind("Name=", 0) == 0)
+                        {
+                            parsed.name = trim(trimmed.substr(5));
+                        }
+                        else if (parsed.icon.empty() && trimmed.rfind("Icon=", 0) == 0)
+                        {
+                            parsed.icon = trim(trimmed.substr(5));
+                        }
+                        else if (parsed.startupWmClass.empty() && trimmed.rfind("StartupWMClass=", 0) == 0)
+                        {
+                            parsed.startupWmClass = lower(trim(trimmed.substr(15)));
+                        }
+                        else if (parsed.execBinary.empty() && trimmed.rfind("Exec=", 0) == 0)
+                        {
+                            parsed.execBinary = extractExecBinary(trim(trimmed.substr(5)));
+                        }
+                    }
+
+                    if (!parsed.name.empty())
+                    {
+                        result.emplace_back(std::move(parsed));
                     }
                 }
             }
+
+            return result;
+        }();
+
+        return entries;
+    }
+
+    inline const DesktopEntry *desktopEntryFor(const std::string &identifier)
+    {
+        const auto needle = lower(normalizeIdentifier(identifier));
+        if (needle.empty())
+        {
+            return nullptr;
         }
 
+        const auto &entries = desktopEntries();
+        for (const auto &entry : entries)
+        {
+            if (entry.stem == needle || entry.startupWmClass == needle || entry.execBinary == needle)
+            {
+                return &entry;
+            }
+        }
+
+        for (const auto &entry : entries)
+        {
+            if (entry.shortStem == needle)
+            {
+                return &entry;
+            }
+        }
+
+        return nullptr;
+    }
+
+    inline std::optional<std::string> desktopNameFor(const std::string &identifier)
+    {
+        if (const auto *entry = desktopEntryFor(identifier); entry && !entry->name.empty())
+        {
+            return entry->name;
+        }
+        return std::nullopt;
+    }
+
+    inline std::optional<std::string> desktopIconFor(const std::string &identifier)
+    {
+        if (const auto *entry = desktopEntryFor(identifier); entry && !entry->icon.empty())
+        {
+            return entry->icon;
+        }
         return std::nullopt;
     }
 
@@ -201,10 +319,6 @@ namespace Soundux::Objects::LinuxAudioAppName
                 continue;
             }
 
-            if (auto desktopName = desktopNameFor(rawIdentifier))
-            {
-                return desktopName;
-            }
             if (auto desktopName = desktopNameFor(identifier))
             {
                 return desktopName;
@@ -230,24 +344,20 @@ namespace Soundux::Objects::LinuxAudioAppName
             }
         }
 
-        std::filesystem::path path(argument);
-        for (const auto &part : path)
+        const std::filesystem::path path(argument);
+        if (path.extension() == ".asar" || path.filename() == "app")
         {
-            auto name = part.string();
-            if (!name.empty() && name != "/" && !isRuntimeName(name) && name != "usr" && name != "lib" &&
-                name != "bin" && name != "share" && name != "app.asar")
+            auto parent = path.parent_path();
+            if (lower(parent.filename().string()) == "resources")
             {
-                if (name == ".config")
-                {
-                    continue;
-                }
-
-                const auto lowerName = lower(name);
-                if (lowerName.find("equibop") != std::string::npos || lowerName.find("vesktop") != std::string::npos ||
-                    lowerName.find("discord") != std::string::npos)
-                {
-                    return name;
-                }
+                parent = parent.parent_path();
+            }
+            auto name = parent.filename().string();
+            const auto lowerName = lower(name);
+            if (!name.empty() && !isRuntimeName(name) && lowerName != "usr" && lowerName != "lib" &&
+                lowerName != "bin" && lowerName != "share" && lowerName != "opt" && lowerName != "app")
+            {
+                return name;
             }
         }
 
@@ -329,6 +439,78 @@ namespace Soundux::Objects::LinuxAudioAppName
         }
 
         return std::nullopt;
+    }
+    inline std::optional<std::string> resolveIcon(std::uint32_t pid, const std::string &application,
+                                                  const std::string &displayName = {})
+    {
+        if (!application.empty())
+        {
+            if (auto icon = desktopIconFor(application))
+            {
+                return icon;
+            }
+        }
+
+        if (!displayName.empty())
+        {
+            if (auto icon = desktopIconFor(displayName))
+            {
+                return icon;
+            }
+        }
+
+        for (const auto &candidate : candidatesFor(pid))
+        {
+            if (auto icon = desktopIconFor(candidate))
+            {
+                return icon;
+            }
+        }
+
+        if (!application.empty() && !isRuntimeName(application))
+        {
+            return lower(normalizeIdentifier(application));
+        }
+
+        return std::nullopt;
+    }
+
+    inline bool isGenericMediaName(const std::string &value)
+    {
+        const auto lowerMedia = lower(trim(value));
+        return lowerMedia.empty() || lowerMedia.find("recordstream") != std::string::npos ||
+               lowerMedia.find("electron") != std::string::npos ||
+               lowerMedia.find("audiostream") != std::string::npos ||
+               lowerMedia.find("webrtc") != std::string::npos || lowerMedia == "playback" ||
+               lowerMedia == "input" || lowerMedia == "output" || lowerMedia == "chromium";
+    }
+
+    inline std::string formatDisplayName(std::uint32_t pid, const std::string &appName, const std::string &binary,
+                                         const std::string &mediaName = {},
+                                         const std::vector<std::string> &identifiers = {})
+    {
+        auto displayName = appName.empty() ? binary : appName;
+        if (auto resolvedName = resolve(pid, binary, identifiers))
+        {
+            displayName = *resolvedName;
+        }
+        else if ((displayName.empty() || isRuntimeName(displayName)) && !isGenericMediaName(mediaName))
+        {
+            displayName = mediaName;
+        }
+
+        if (!binary.empty() && !displayName.empty() && binary != displayName)
+        {
+            const auto lowerBinary = lower(binary);
+            const auto lowerDisplay = lower(displayName);
+
+            if (lowerDisplay.find(lowerBinary) == std::string::npos)
+            {
+                return displayName + " (" + binary + ")";
+            }
+        }
+
+        return displayName;
     }
 } // namespace Soundux::Objects::LinuxAudioAppName
 #endif

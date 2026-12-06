@@ -48,39 +48,6 @@ namespace Soundux::Objects
         return result;
     }
 
-    static std::string formatAppName(std::uint32_t pid, const std::string &appName, const std::string &binary,
-                                     const std::string &mediaName = {},
-                                     const std::vector<std::string> &identifiers = {})
-    {
-        auto displayName = appName.empty() ? binary : appName;
-        if (auto resolvedName = LinuxAudioAppName::resolve(pid, binary, identifiers))
-        {
-            displayName = *resolvedName;
-        }
-        if (!mediaName.empty() && mediaName != displayName)
-        {
-            const auto lowerMediaName = LinuxAudioAppName::lower(mediaName);
-            if (lowerMediaName.find("recordstream") == std::string::npos &&
-                lowerMediaName.find("electron") == std::string::npos)
-            {
-                displayName = mediaName;
-            }
-        }
-
-        if (!binary.empty() && !displayName.empty() && binary != displayName)
-        {
-            auto lowerBinary = LinuxAudioAppName::lower(binary);
-            auto lowerDisplay = LinuxAudioAppName::lower(displayName);
-
-            if (lowerDisplay.find(lowerBinary) == std::string::npos)
-            {
-                return displayName + " (" + binary + ")";
-            }
-        }
-
-        return displayName;
-    }
-
     static std::string appIdentity(std::uint32_t pid, const std::string &binary,
                                    const std::vector<std::string> &identifiers = {}, const std::string &fallback = {})
     {
@@ -106,6 +73,7 @@ namespace Soundux::Objects
 
     void PipeWire::sync()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         spa_hook coreListener;
         int pending = 0;
 
@@ -351,6 +319,7 @@ namespace Soundux::Objects
                     thiz->sync();
                     spa_hook_remove(&listener);
                     PipeWireApi::proxy_destroy(reinterpret_cast<pw_proxy *>(boundNode));
+                    thiz->graphChanged = true;
                 }
             }
             if (strcmp(type, PW_TYPE_INTERFACE_Port) == 0)
@@ -393,6 +362,7 @@ namespace Soundux::Objects
                             scopedPorts->erase(id);
                         }
                     }
+                    thiz->graphChanged = true;
                 }
             }
         }
@@ -407,18 +377,21 @@ namespace Soundux::Objects
             if (scopedNodes->find(id) != scopedNodes->end())
             {
                 scopedNodes->erase(id);
+                thiz->graphChanged = true;
             }
 
             auto scopedPorts = thiz->ports.scoped();
             if (scopedPorts->find(id) != scopedPorts->end())
             {
                 scopedPorts->erase(id);
+                thiz->graphChanged = true;
             }
 
             for (auto &[nodeId, node] : *scopedNodes)
             {
                 if (node.ports.erase(id) > 0)
                 {
+                    thiz->graphChanged = true;
                     break;
                 }
             }
@@ -474,8 +447,45 @@ namespace Soundux::Objects
         return createNullSink();
     }
 
+    int PipeWire::getEventFd() const
+    {
+        if (!loop)
+        {
+            return -1;
+        }
+        auto *pwLoop = PipeWireApi::main_loop_get_loop(loop);
+        return pwLoop ? pw_loop_get_fd(pwLoop) : -1;
+    }
+
+    bool PipeWire::processEvents()
+    {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
+        if (!loop)
+        {
+            return false;
+        }
+
+        auto *pwLoop = PipeWireApi::main_loop_get_loop(loop);
+        if (!pwLoop)
+        {
+            return false;
+        }
+
+        graphChanged = false;
+        for (int i = 0; i < 32; ++i)
+        {
+            if (pw_loop_iterate(pwLoop, 0) <= 0)
+            {
+                break;
+            }
+        }
+
+        return graphChanged;
+    }
+
     void PipeWire::destroy()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (usingSounduxAsDefaultSource)
         {
             revertDefault();
@@ -579,6 +589,7 @@ namespace Soundux::Objects
 
     std::vector<std::shared_ptr<RecordingApp>> PipeWire::getRecordingApps()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         sync();
         std::vector<std::shared_ptr<RecordingApp>> rtn;
 
@@ -605,8 +616,8 @@ namespace Soundux::Objects
                     PipeWireRecordingApp app;
                     app.pid = node.pid;
                     app.nodeId = nodeId;
-                    app.name = formatAppName(node.pid, node.name, node.applicationBinary, node.mediaName,
-                                             node.applicationIdentifiers);
+                    app.name = LinuxAudioAppName::formatDisplayName(node.pid, node.name, node.applicationBinary,
+                                                                    node.mediaName, node.applicationIdentifiers);
                     if (app.name.empty())
                     {
                         app.name = identity;
@@ -622,6 +633,7 @@ namespace Soundux::Objects
 
     std::vector<std::shared_ptr<PlaybackApp>> PipeWire::getPlaybackApps()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         sync();
         std::vector<std::shared_ptr<PlaybackApp>> rtn;
 
@@ -648,8 +660,8 @@ namespace Soundux::Objects
                     PipeWirePlaybackApp app;
                     app.pid = node.pid;
                     app.nodeId = nodeId;
-                    app.name = formatAppName(node.pid, node.name, node.applicationBinary, node.mediaName,
-                                             node.applicationIdentifiers);
+                    app.name = LinuxAudioAppName::formatDisplayName(node.pid, node.name, node.applicationBinary,
+                                                                    node.mediaName, node.applicationIdentifiers);
                     if (app.name.empty())
                     {
                         app.name = identity;
@@ -665,6 +677,7 @@ namespace Soundux::Objects
 
     std::shared_ptr<PlaybackApp> PipeWire::getPlaybackApp(const std::string &app)
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         sync();
         auto scopedNodes = nodes.scoped();
         for (const auto &[nodeId, node] : *scopedNodes)
@@ -679,8 +692,8 @@ namespace Soundux::Objects
                 PipeWirePlaybackApp app;
                 app.pid = node.pid;
                 app.nodeId = nodeId;
-                app.name = formatAppName(node.pid, node.name, node.applicationBinary, node.mediaName,
-                                         node.applicationIdentifiers);
+                app.name = LinuxAudioAppName::formatDisplayName(node.pid, node.name, node.applicationBinary,
+                                                                node.mediaName, node.applicationIdentifiers);
                 app.application = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
                                               node.rawName);
                 return std::make_shared<PipeWirePlaybackApp>(app);
@@ -692,6 +705,7 @@ namespace Soundux::Objects
 
     std::shared_ptr<RecordingApp> PipeWire::getRecordingApp(const std::string &app)
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         sync();
         auto scopedNodes = nodes.scoped();
         for (const auto &[nodeId, node] : *scopedNodes)
@@ -706,8 +720,8 @@ namespace Soundux::Objects
                 PipeWireRecordingApp app;
                 app.pid = node.pid;
                 app.nodeId = nodeId;
-                app.name = formatAppName(node.pid, node.name, node.applicationBinary, node.mediaName,
-                                         node.applicationIdentifiers);
+                app.name = LinuxAudioAppName::formatDisplayName(node.pid, node.name, node.applicationBinary,
+                                                                node.mediaName, node.applicationIdentifiers);
                 app.application = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
                                               node.rawName);
                 return std::make_shared<PipeWireRecordingApp>(app);
@@ -719,6 +733,7 @@ namespace Soundux::Objects
 
     bool PipeWire::useAsDefault()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (!metadata)
         {
             Fancy::fancy.logTime().warning()
@@ -726,12 +741,12 @@ namespace Soundux::Objects
             return false;
         }
 
-        if (!usingSounduxAsDefaultSource)
+        constexpr auto sounduxMonitor = "soundux_sink.monitor";
+        if (!usingSounduxAsDefaultSource && !defaultMicrophone.empty() && defaultMicrophone != sounduxMonitor)
         {
             defaultMicrophoneBeforeSoundux = defaultMicrophone;
         }
 
-        constexpr auto sounduxMonitor = "soundux_sink.monitor";
         auto value = nlohmann::json({{"name", sounduxMonitor}}).dump();
         auto liveResult =
             pw_metadata_set_property(metadata, 0, "default.audio.source", "Spa:String:JSON", value.c_str());
@@ -752,6 +767,7 @@ namespace Soundux::Objects
 
     bool PipeWire::revertDefault()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (!metadata || defaultMicrophoneBeforeSoundux.empty())
         {
             usingSounduxAsDefaultSource = false;
@@ -821,6 +837,7 @@ namespace Soundux::Objects
 
     bool PipeWire::inputSoundTo(std::shared_ptr<RecordingApp> app)
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (!app)
         {
             Fancy::fancy.logTime().warning() << "Invalid app" << std::endl;
@@ -833,23 +850,11 @@ namespace Soundux::Objects
             return false;
         }
 
-        bool success = false;
+        sync();
         auto nodes = this->nodes.copy();
         auto ports = this->ports.copy();
 
-        if (soundInputLinks.count(app->application))
-        {
-            for (const auto &id : soundInputLinks.at(app->application))
-            {
-                deleteLink(id);
-            }
-            soundInputLinks.at(app->application).clear();
-        }
-        else
-        {
-            soundInputLinks.emplace(app->application, std::vector<std::uint32_t>{});
-        }
-
+        std::map<std::uint32_t, std::uint32_t> desiredTargetToSourcePort;
         for (const auto &[nodeId, node] : nodes)
         {
             if (!isRecordingStream(node))
@@ -861,14 +866,13 @@ namespace Soundux::Objects
                 node.applicationBinary != app->application)
                 continue;
 
-            std::set<std::uint32_t> linkedTargetPorts;
             for (const auto &[portId, port] : ports)
             {
                 if (port.direction == SPA_DIRECTION_OUTPUT && port.portAlias.find("soundux") != std::string::npos)
                 {
                     for (const auto &nodePort : nodePorts(nodes, ports, nodeId))
                     {
-                        if (linkedTargetPorts.count(nodePort.id))
+                        if (desiredTargetToSourcePort.count(nodePort.id))
                         {
                             continue;
                         }
@@ -880,18 +884,41 @@ namespace Soundux::Objects
 
                             if (nodePort.side == port.side || nodePort.side == Side::MONO)
                             {
-                                auto link = linkPorts(nodePort.id, portId);
-
-                                if (link)
-                                {
-                                    success = true;
-                                    linkedTargetPorts.emplace(nodePort.id);
-                                    soundInputLinks.at(app->application).emplace_back(*link);
-                                }
+                                desiredTargetToSourcePort.emplace(nodePort.id, portId);
                             }
                         }
                     }
                 }
+            }
+        }
+
+        auto &existingLinks = soundInputLinks[app->application];
+        for (auto it = existingLinks.begin(); it != existingLinks.end();)
+        {
+            if (!desiredTargetToSourcePort.count(it->first))
+            {
+                deleteLink(it->second);
+                it = existingLinks.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        bool success = false;
+        for (const auto &[targetPortId, sourcePortId] : desiredTargetToSourcePort)
+        {
+            if (existingLinks.count(targetPortId))
+            {
+                success = true;
+                continue;
+            }
+
+            if (auto link = linkPorts(targetPortId, sourcePortId))
+            {
+                success = true;
+                existingLinks.emplace(targetPortId, *link);
             }
         }
 
@@ -906,11 +933,12 @@ namespace Soundux::Objects
 
     bool PipeWire::stopSoundInput()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         for (const auto &[appBinary, links] : soundInputLinks)
         {
-            for (const auto &id : links)
+            for (const auto &[targetPortId, linkId] : links)
             {
-                deleteLink(id);
+                deleteLink(linkId);
             }
         }
         soundInputLinks.clear();
@@ -920,6 +948,7 @@ namespace Soundux::Objects
 
     bool PipeWire::passthroughFrom(std::shared_ptr<PlaybackApp> app)
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (!app)
         {
             Fancy::fancy.logTime().warning() << "Invalid app" << std::endl;
@@ -953,12 +982,18 @@ namespace Soundux::Objects
                 node.applicationBinary != app->application)
                 continue;
 
+            std::set<std::uint32_t> linkedSourcePorts;
             for (const auto &[portId, port] : ports)
             {
                 if (port.direction == SPA_DIRECTION_INPUT && port.portAlias.find("soundux") != std::string::npos)
                 {
                     for (const auto &nodePort : nodePorts(nodes, ports, nodeId))
                     {
+                        if (linkedSourcePorts.count(nodePort.id))
+                        {
+                            continue;
+                        }
+
                         if (nodePort.side == Side::UNDEFINED || port.side == Side::UNDEFINED)
                             continue;
 
@@ -971,6 +1006,7 @@ namespace Soundux::Objects
                                 if (link)
                                 {
                                     success = true;
+                                    linkedSourcePorts.emplace(nodePort.id);
                                     passthroughLinks.at(app->application).emplace_back(*link);
                                 }
                             }
@@ -990,6 +1026,7 @@ namespace Soundux::Objects
 
     std::set<std::string> PipeWire::currentlyInputApps()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         std::set<std::string> rtn;
         for (const auto &[app, links] : soundInputLinks)
         {
@@ -1000,6 +1037,7 @@ namespace Soundux::Objects
     }
     std::set<std::string> PipeWire::currentlyPassedThrough()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         std::set<std::string> rtn;
         for (const auto &[app, links] : passthroughLinks)
         {
@@ -1011,6 +1049,7 @@ namespace Soundux::Objects
 
     bool PipeWire::stopPassthrough(const std::string &app)
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (passthroughLinks.find(app) != passthroughLinks.end())
         {
             for (const auto &id : passthroughLinks.at(app))
@@ -1030,6 +1069,7 @@ namespace Soundux::Objects
 
     bool PipeWire::stopAllPassthrough()
     {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         for (const auto &[appBinary, links] : passthroughLinks)
         {
             for (const auto &id : links)

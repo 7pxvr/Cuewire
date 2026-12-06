@@ -55,6 +55,15 @@ namespace Soundux
 
             virtual std::vector<std::shared_ptr<PlaybackApp>> getPlaybackApps() = 0;
             virtual std::vector<std::shared_ptr<RecordingApp>> getRecordingApps() = 0;
+
+            virtual int getEventFd() const
+            {
+                return -1;
+            }
+            virtual bool processEvents()
+            {
+                return false;
+            }
         };
     } // namespace Objects
 } // namespace Soundux

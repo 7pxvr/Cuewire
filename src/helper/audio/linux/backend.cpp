@@ -11,41 +11,72 @@ namespace Soundux::Objects
 {
     std::shared_ptr<AudioBackend> AudioBackend::createInstance(Enums::BackendType backend)
     {
-        std::shared_ptr<AudioBackend> instance;
-        if (backend == Enums::BackendType::PulseAudio)
-        {
-            instance = std::shared_ptr<PulseAudio>(new PulseAudio()); // NOLINT
-            auto pulseInstance = std::dynamic_pointer_cast<PulseAudio>(instance);
-
+        auto tryPulseAudio = []() -> std::pair<std::shared_ptr<PulseAudio>, bool> {
+            auto pulseInstance = std::shared_ptr<PulseAudio>(new PulseAudio()); // NOLINT
             if (pulseInstance && pulseInstance->setup())
             {
                 if (!pulseInstance->switchOnConnectPresent())
                 {
                     if (pulseInstance->loadModules())
                     {
-                        return instance;
+                        return {pulseInstance, true};
                     }
                 }
                 else
                 {
-                    return instance;
+                    return {pulseInstance, true};
                 }
+            }
+            return {pulseInstance, false};
+        };
+
+        auto tryPipeWire = []() -> std::shared_ptr<PipeWire> {
+            auto pipeWireInstance = std::shared_ptr<PipeWire>(new PipeWire()); // NOLINT
+            if (pipeWireInstance->setup())
+            {
+                return pipeWireInstance;
+            }
+            return nullptr;
+        };
+
+        if (backend == Enums::BackendType::PulseAudio)
+        {
+            auto [pulseInstance, ready] = tryPulseAudio();
+            if (ready)
+            {
+                return pulseInstance;
             }
 
             if (pulseInstance && pulseInstance->isRunningPipeWire())
             {
                 pulseInstance->destroy();
-                backend = Enums::BackendType::PipeWire;
-                Globals::gSettings.audioBackend = backend;
+                if (auto pipeWireInstance = tryPipeWire())
+                {
+                    Globals::gSettings.audioBackend = Enums::BackendType::PipeWire;
+                    return pipeWireInstance;
+                }
+            }
+            else if (pulseInstance)
+            {
+                pulseInstance->destroy();
             }
         }
-
-        if (backend == Enums::BackendType::PipeWire)
+        else if (backend == Enums::BackendType::PipeWire)
         {
-            instance = std::shared_ptr<PipeWire>(new PipeWire()); // NOLINT
-            if (instance->setup())
+            if (auto pipeWireInstance = tryPipeWire())
             {
-                return instance;
+                return pipeWireInstance;
+            }
+
+            auto [pulseInstance, ready] = tryPulseAudio();
+            if (ready)
+            {
+                Globals::gSettings.audioBackend = Enums::BackendType::PulseAudio;
+                return pulseInstance;
+            }
+            if (pulseInstance)
+            {
+                pulseInstance->destroy();
             }
         }
 
