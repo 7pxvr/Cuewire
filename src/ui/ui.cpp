@@ -8,10 +8,9 @@
 #include <helper/audio/linux/pipewire/pipewire.hpp>
 #include <helper/audio/linux/pulseaudio/pulseaudio.hpp>
 #include <helper/misc/misc.hpp>
-#include <nfd.hpp>
 #include <optional>
 #include <set>
-#if defined(__linux__) && defined(SOUNDUX_WEBVIEW_QT)
+#if defined(SOUNDUX_UI_QT)
 #include <QFileDialog>
 #include <QString>
 #endif
@@ -46,7 +45,6 @@ namespace Soundux::Objects
 
     void Window::setup()
     {
-        NFD::Init();
         Globals::gHotKeys.init();
         for (auto &tab : Globals::gData.getTabs())
         {
@@ -56,7 +54,6 @@ namespace Soundux::Objects
     }
     Window::~Window()
     {
-        NFD::Quit();
         Globals::gHotKeys.stop();
     }
     std::vector<Sound> Window::getTabContent(const Tab &tab) const
@@ -157,90 +154,72 @@ namespace Soundux::Objects
         Fancy::fancy.logTime().warning() << "Path " >> tab.path << " does not exist" << std::endl;
         return {};
     }
+    std::vector<Tab> Window::addTabFromPath(const std::string &path)
+    {
+        if (std::filesystem::exists(path))
+        {
+            const auto &rootPath = path;
+            std::vector<Tab> tabs;
+
+            if (!Globals::gData.doesTabExist(rootPath))
+            {
+                Tab rootTab;
+                rootTab.path = rootPath;
+                rootTab.sounds = getTabContent(rootTab);
+                rootTab.name = std::filesystem::path(rootPath).filename().u8string();
+
+                tabs.emplace_back(Globals::gData.addTab(std::move(rootTab)));
+            }
+
+            for (const auto &entry : std::filesystem::directory_iterator(path))
+            {
+                if (entry.is_directory())
+                {
+                    auto subPath = entry.path().u8string();
+                    std::transform(subPath.begin(), subPath.end(), subPath.begin(),
+                                   [](char c) { return c == '\\' ? '/' : c; });
+
+                    const std::filesystem::path &subFolder(subPath);
+
+                    if (!subFolder.empty() && !Globals::gData.doesTabExist(subPath))
+                    {
+                        Tab subFolderTab;
+                        subFolderTab.path = subPath;
+                        subFolderTab.sounds = getTabContent(subFolderTab);
+                        subFolderTab.name = subFolder.filename().u8string();
+
+                        if (!subFolderTab.sounds.empty())
+                        {
+                            tabs.emplace_back(Globals::gData.addTab(std::move(subFolderTab)));
+                        }
+                    }
+                }
+            }
+
+            return tabs;
+        }
+
+        Fancy::fancy.logTime().warning() << "Selected Folder does not exist!" << std::endl;
+        onError(Enums::ErrorCode::FolderDoesNotExist);
+        return {};
+    }
+
     std::vector<Tab> Window::addTab()
     {
-#if defined(_WIN32)
-        static std::wstring lastPath = Helpers::widen(std::getenv("USERPROFILE")); // NOLINT
-#else
-        static std::string lastPath = std::getenv("HOME"); // NOLINT
-#endif
-
-#if defined(__linux__) && defined(SOUNDUX_WEBVIEW_QT)
+#if defined(SOUNDUX_UI_QT)
+        static std::string lastPath = std::getenv("HOME") ? std::getenv("HOME") : ""; // NOLINT
         auto selectedPath = QFileDialog::getExistingDirectory(
             nullptr, QStringLiteral("Add tab"), QString::fromStdString(lastPath), QFileDialog::ShowDirsOnly);
         if (!selectedPath.isEmpty())
         {
-            std::string path = selectedPath.toStdString();
-#else
-        nfdnchar_t *outpath = {};
-        auto result = NFD::PickFolder(outpath, lastPath.empty() ? nullptr : lastPath.c_str());
-
-        if (result == NFD_OKAY)
-        {
-#if defined(_WIN32)
-            std::wstring path(outpath);
-            std::transform(path.begin(), path.end(), path.begin(), [](wchar_t c) { return c == '\\' ? '/' : c; });
-#else
-            std::string path(outpath);
-#endif
-            NFD_FreePathN(outpath);
-#endif
-
+            const std::string path = selectedPath.toStdString();
             if (std::filesystem::exists(path))
             {
-#if defined(_WIN32)
-                auto rootPath = Helpers::narrow(path);
-#else
-                const auto &rootPath = path;
-#endif
-                std::vector<Tab> tabs;
-                lastPath = std::filesystem::path(path).parent_path();
-#if defined(_WIN32)
-                std::transform(lastPath.begin(), lastPath.end(), lastPath.begin(),
-                               [](wchar_t c) { return c == '/' ? '\\' : c; });
-#endif
-
-                if (!Globals::gData.doesTabExist(rootPath))
-                {
-                    Tab rootTab;
-                    rootTab.path = rootPath;
-                    rootTab.sounds = getTabContent(rootTab);
-                    rootTab.name = std::filesystem::path(rootPath).filename().u8string();
-
-                    tabs.emplace_back(Globals::gData.addTab(std::move(rootTab)));
-                }
-
-                for (const auto &entry : std::filesystem::directory_iterator(path))
-                {
-                    if (entry.is_directory())
-                    {
-                        auto path = entry.path().u8string();
-                        std::transform(path.begin(), path.end(), path.begin(),
-                                       [](char c) { return c == '\\' ? '/' : c; });
-
-                        const std::filesystem::path &subFolder(path);
-
-                        if (!subFolder.empty() && !Globals::gData.doesTabExist(path))
-                        {
-                            Tab subFolderTab;
-                            subFolderTab.path = path;
-                            subFolderTab.sounds = getTabContent(subFolderTab);
-                            subFolderTab.name = subFolder.filename().u8string();
-
-                            if (!subFolderTab.sounds.empty())
-                            {
-                                tabs.emplace_back(Globals::gData.addTab(std::move(subFolderTab)));
-                            }
-                        }
-                    }
-                }
-
-                return tabs;
+                lastPath = std::filesystem::path(path).parent_path().string();
             }
-            Fancy::fancy.logTime().warning() << "Selected Folder does not exist!" << std::endl;
-            onError(Enums::ErrorCode::FolderDoesNotExist);
+            return addTabFromPath(path);
         }
-
+#endif
         return {};
     }
 #if defined(__linux__)
@@ -521,6 +500,9 @@ namespace Soundux::Objects
     std::vector<Tab> Window::removeTab(const std::uint32_t &id)
     {
         Globals::gData.removeTabById(id);
+#if defined(__linux__)
+        Globals::gHotKeys.refreshWaylandGlobalShortcuts();
+#endif
         return Globals::gData.getTabs();
     }
     bool Window::stopSound(const std::uint32_t &id)
@@ -656,6 +638,11 @@ namespace Soundux::Objects
 
         if (settings.rememberApplications)
         {
+            if (settings.disabledApplications.empty() && !oldSettings.disabledApplications.empty())
+            {
+                settings.disabledApplications = oldSettings.disabledApplications;
+            }
+
             if (!settings.useAsDefaultDevice && !oldSettings.useAsDefaultDevice &&
                 settings.outputs != oldSettings.outputs)
             {
@@ -685,7 +672,9 @@ namespace Soundux::Objects
             }
 
 #if defined(__linux__)
-            if (Globals::gAudioBackend)
+            if (Globals::gAudioBackend &&
+                (settings.outputs != oldSettings.outputs ||
+                 settings.rememberApplications != oldSettings.rememberApplications))
             {
                 for (const auto &output : settings.outputs)
                 {
@@ -856,6 +845,9 @@ namespace Soundux::Objects
             auto newTab = Globals::gData.setTab(id, *tab);
             if (newTab)
             {
+#if defined(__linux__)
+                Globals::gHotKeys.refreshWaylandGlobalShortcuts();
+#endif
                 return newTab;
             }
         }
@@ -873,6 +865,9 @@ namespace Soundux::Objects
             auto newTab = Globals::gData.setTab(id, *tab);
             if (newTab)
             {
+#if defined(__linux__)
+                Globals::gHotKeys.refreshWaylandGlobalShortcuts();
+#endif
                 return newTab;
             }
         }
@@ -941,22 +936,21 @@ namespace Soundux::Objects
                     }
                     if (Globals::gIcons)
                     {
+                        int pid = 0;
                         if (auto pulseApp = std::dynamic_pointer_cast<PulseRecordingApp>(stream); pulseApp)
                         {
-                            auto icon = Soundux::Globals::gIcons->getIcon(static_cast<int>(pulseApp->pid));
-                            if (icon)
-                            {
-                                iconStream->appIcon = *icon;
-                            }
+                            pid = static_cast<int>(pulseApp->pid);
                         }
                         else if (auto pipeWireApp = std::dynamic_pointer_cast<PipeWireRecordingApp>(stream);
                                  pipeWireApp)
                         {
-                            auto icon = Soundux::Globals::gIcons->getIcon(static_cast<int>(pipeWireApp->pid));
-                            if (icon)
-                            {
-                                iconStream->appIcon = *icon;
-                            }
+                            pid = static_cast<int>(pipeWireApp->pid);
+                        }
+
+                        if (auto icon = Soundux::Globals::gIcons->getIconForApp(pid, iconStream->application,
+                                                                                iconStream->name))
+                        {
+                            iconStream->appIcon = *icon;
                         }
                     }
 
@@ -988,7 +982,17 @@ namespace Soundux::Objects
                     remembered.name = application;
                 }
 
-                uniqueStreams.emplace_back(std::make_shared<IconRecordingApp>(remembered));
+                auto iconStream = std::make_shared<IconRecordingApp>(remembered);
+                iconStream->isActive = false;
+                if (Globals::gIcons)
+                {
+                    if (auto icon = Soundux::Globals::gIcons->getIconForApp(0, iconStream->application,
+                                                                            iconStream->name))
+                    {
+                        iconStream->appIcon = *icon;
+                    }
+                }
+                uniqueStreams.emplace_back(iconStream);
             }
         }
 
@@ -1018,21 +1022,20 @@ namespace Soundux::Objects
 
                     if (Globals::gIcons)
                     {
+                        int pid = 0;
                         if (auto pulseApp = std::dynamic_pointer_cast<PulsePlaybackApp>(stream); pulseApp)
                         {
-                            auto icon = Soundux::Globals::gIcons->getIcon(static_cast<int>(pulseApp->pid));
-                            if (icon)
-                            {
-                                iconStream->appIcon = *icon;
-                            }
+                            pid = static_cast<int>(pulseApp->pid);
                         }
-                        if (auto pipeWireApp = std::dynamic_pointer_cast<PipeWirePlaybackApp>(stream); pipeWireApp)
+                        else if (auto pipeWireApp = std::dynamic_pointer_cast<PipeWirePlaybackApp>(stream); pipeWireApp)
                         {
-                            auto icon = Soundux::Globals::gIcons->getIcon(static_cast<int>(pipeWireApp->pid));
-                            if (icon)
-                            {
-                                iconStream->appIcon = *icon;
-                            }
+                            pid = static_cast<int>(pipeWireApp->pid);
+                        }
+
+                        if (auto icon = Soundux::Globals::gIcons->getIconForApp(pid, iconStream->application,
+                                                                                iconStream->name))
+                        {
+                            iconStream->appIcon = *icon;
                         }
                     }
 

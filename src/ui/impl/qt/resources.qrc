@@ -1,0 +1,5 @@
+<RCC>
+    <qresource prefix="/assets">
+        <file alias="soundux.png">../../../../assets/soundux.png</file>
+    </qresource>
+</RCC>

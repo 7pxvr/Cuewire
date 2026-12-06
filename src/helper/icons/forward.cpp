@@ -1,4 +1,4 @@
-#if defined(__linux__)
+#if defined(__linux__) && !defined(SOUNDUX_UI_QT)
 #include "forward.hpp"
 #include <dlfcn.h>
 #include <fancy.hpp>

@@ -1,28 +1,28 @@
 #if defined(__linux__)
 #include "icons.hpp"
-#include <dlfcn.h>
-#include <cstdlib>
 #include <fancy.hpp>
 #include <filesystem>
 #include <fstream>
+#include <helper/audio/linux/app_name.hpp>
+#include <helper/misc/misc.hpp>
+
+#if defined(SOUNDUX_UI_QT)
+#include <QGuiApplication>
+#include <QIcon>
+#include <QString>
+#else
+#include <dlfcn.h>
 #include <helper/base64/base64.hpp>
-#include <optional>
-#include <regex>
+#endif
 
 namespace Soundux::Objects
 {
-    static bool isWaylandSession()
-    {
-        const auto *waylandDisplay = std::getenv("WAYLAND_DISPLAY"); // NOLINT
-        const auto *sessionType = std::getenv("XDG_SESSION_TYPE");   // NOLINT
-
-        return (waylandDisplay && std::string(waylandDisplay).length() > 0) ||
-               (sessionType && std::string(sessionType) == "wayland");
-    }
-
     bool IconFetcher::setup()
     {
-        if (isWaylandSession())
+#if defined(SOUNDUX_UI_QT)
+        return true;
+#else
+        if (Helpers::isWaylandSession())
         {
             Fancy::fancy.logTime().message()
                 << "Wayland session detected - X11 window icon support is disabled" << std::endl;
@@ -35,21 +35,30 @@ namespace Soundux::Objects
             return false;
         }
 
-        gdk_init(nullptr, nullptr);
-        screen = LibWnck::getDefaultScreen();
-
-        if (!screen)
+        void *gtk = dlopen("libgtk-3.so.0", RTLD_LAZY);
+        if (!gtk)
         {
-            Fancy::fancy.logTime().warning() << "Failed to get default screen!" << std::endl;
+            Fancy::fancy.logTime().message() << "GTK was not found - Icon support is not available" << std::endl;
             return false;
         }
 
-        return true;
+        auto *gtkInit = reinterpret_cast<void (*)(int *, char ***)>(dlsym(gtk, "gtk_init"));
+        if (!gtkInit)
+        {
+            Fancy::fancy.logTime().message() << "Failed to find gtk_init" << std::endl;
+            return false;
+        }
+
+        gtkInit(nullptr, nullptr);
+        screen = LibWnck::getDefaultScreen();
+
+        return screen != nullptr;
+#endif
     }
+
     std::shared_ptr<IconFetcher> IconFetcher::createInstance()
     {
         auto instance = std::shared_ptr<IconFetcher>(new IconFetcher()); // NOLINT
-
         if (instance->setup())
         {
             return instance;
@@ -58,38 +67,118 @@ namespace Soundux::Objects
         Fancy::fancy.logTime().message() << "IconFetcher is not available" << std::endl;
         return nullptr;
     }
+
     std::optional<int> IconFetcher::getPpid(int pid)
     {
-        std::filesystem::path path("/proc/" + std::to_string(pid));
+        auto path = "/proc/" + std::to_string(pid) + "/stat";
         if (std::filesystem::exists(path))
         {
-            auto statusFile = path / "status";
-            if (std::filesystem::exists(statusFile) && std::filesystem::is_regular_file(statusFile))
+            std::ifstream stat(path);
+            std::string line;
+            std::getline(stat, line);
+            if (!line.empty())
             {
-                static const std::regex pidRegex(R"(PPid:(\ +|\t)(\d+))");
-                std::ifstream statusStream(statusFile);
+                std::string ppid;
+                std::uint8_t spaces = 0;
 
-                std::string line;
-                std::smatch match;
-                while (std::getline(statusStream, line))
+                for (const auto &character : line)
                 {
-                    if (std::regex_search(line, match, pidRegex))
+                    if (character == ' ')
                     {
-                        if (match[2].matched)
-                        {
-                            return std::stoi(match[2]);
-                        }
+                        spaces++;
+                    }
+                    else if (spaces == 3)
+                    {
+                        ppid += character;
+                    }
+                    else if (spaces > 3)
+                    {
+                        break;
                     }
                 }
 
-                Fancy::fancy.logTime().warning() << "Failed to find ppid of " >> pid << std::endl;
-                return std::nullopt;
+                if (!ppid.empty())
+                {
+                    return std::stoi(ppid);
+                }
+            }
+        }
+        return std::nullopt;
+    }
+
+#if defined(SOUNDUX_UI_QT)
+    static bool isUsableIconSpec(const std::string &iconSpec)
+    {
+        if (iconSpec.empty() || !QGuiApplication::instance())
+        {
+            return false;
+        }
+
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(iconSpec, ec))
+        {
+            return !QIcon(QString::fromStdString(iconSpec)).isNull();
+        }
+        return QIcon::hasThemeIcon(QString::fromStdString(iconSpec));
+    }
+
+    std::optional<std::string> IconFetcher::getIcon(int pid, [[maybe_unused]] bool recursive)
+    {
+        if (pid <= 0)
+        {
+            return std::nullopt;
+        }
+
+        if (auto it = cache.find(pid); it != cache.end())
+        {
+            return it->second.empty() ? std::nullopt : std::optional<std::string>(it->second);
+        }
+
+        if (auto iconSpec = LinuxAudioAppName::resolveIcon(static_cast<std::uint32_t>(pid), ""))
+        {
+            if (isUsableIconSpec(*iconSpec))
+            {
+                cache.emplace(pid, *iconSpec);
+                return iconSpec;
             }
         }
 
-        Fancy::fancy.logTime().warning() << "Failed to find ppid of " >> pid << ", process does not exist" << std::endl;
+        cache.emplace(pid, "");
         return std::nullopt;
     }
+
+    std::optional<std::string> IconFetcher::getIconForApp(int pid, const std::string &application,
+                                                          const std::string &displayName)
+    {
+        const auto cacheKey = LinuxAudioAppName::lower(application.empty() ? displayName : application);
+        if (!cacheKey.empty())
+        {
+            if (auto it = appIconCache.find(cacheKey); it != appIconCache.end())
+            {
+                return it->second.empty() ? std::nullopt : std::optional<std::string>(it->second);
+            }
+        }
+
+        if (auto iconSpec = LinuxAudioAppName::resolveIcon(pid > 0 ? static_cast<std::uint32_t>(pid) : 0, application,
+                                                           displayName))
+        {
+            if (isUsableIconSpec(*iconSpec))
+            {
+                if (!cacheKey.empty())
+                {
+                    appIconCache.emplace(cacheKey, *iconSpec);
+                }
+                return iconSpec;
+            }
+        }
+
+        if (!cacheKey.empty())
+        {
+            appIconCache.emplace(cacheKey, "");
+        }
+        return std::nullopt;
+    }
+#else
     std::optional<std::string> IconFetcher::getIcon(int pid, bool recursive)
     {
         if (cache.find(pid) != cache.end())
@@ -97,57 +186,68 @@ namespace Soundux::Objects
             return cache.at(pid);
         }
 
-        LibWnck::forceUpdate(screen);
-        auto *windows = LibWnck::getScreenWindows(screen);
-
-        for (auto *item = windows; item != nullptr; item = item->next)
+        if (screen)
         {
-            auto *window = reinterpret_cast<LibWnck::Window *>(item->data);
-            auto _pid = LibWnck::getWindowPID(window);
+            LibWnck::forceUpdate(screen);
 
-            if (pid == _pid)
+            for (auto *windowList = LibWnck::getScreenWindows(screen); windowList != nullptr;
+                 windowList = windowList->next)
             {
-                auto *icon = LibWnck::getWindowIcon(window);
+                auto *window = reinterpret_cast<LibWnck::Window *>(windowList->data);
 
-                gsize size = 4096;
-                auto *iconBuff = new gchar[size];
-
-                GError *error = nullptr;
-                if (gdk_pixbuf_save_to_buffer(icon, &iconBuff, &size, "png", &error, NULL) != TRUE)
+                auto windowPid = LibWnck::getWindowPID(window);
+                if (windowPid == pid)
                 {
-                    Fancy::fancy.logTime().warning() << "Failed to save icon to buffer, error: " << error->message
-                                                     << "(" << error->code << ")" << std::endl;
-                    delete[] iconBuff;
-                    return std::nullopt;
+                    auto *icon = LibWnck::getWindowIcon(window);
+                    if (icon)
+                    {
+                        auto width = gdk_pixbuf_get_width(icon);
+                        auto height = gdk_pixbuf_get_height(icon);
+
+                        if (width <= 0 || height <= 0)
+                        {
+                            continue;
+                        }
+
+                        char *rawBuffer = nullptr;
+                        gsize bufferSize = 0;
+
+                        if (gdk_pixbuf_save_to_buffer(icon, &rawBuffer, &bufferSize, "png", nullptr, nullptr))
+                        {
+                            std::string pngData(rawBuffer, bufferSize);
+                            g_free(rawBuffer);
+
+                            auto encodedIcon = Base64::encode(pngData);
+                            cache.emplace(pid, encodedIcon);
+                            return encodedIcon;
+                        }
+                    }
                 }
+            }
 
-                auto base64 = base64_encode(reinterpret_cast<const unsigned char *>(iconBuff), size, false);
-                delete[] iconBuff;
-
-                if (cache.find(pid) == cache.end())
+            if (recursive)
+            {
+                auto ppid = getPpid(pid);
+                if (ppid)
                 {
-                    cache.insert({pid, base64});
+                    auto parentIcon = getIcon(*ppid, false);
+                    if (parentIcon)
+                    {
+                        cache.emplace(pid, *parentIcon);
+                        return parentIcon;
+                    }
                 }
-
-                return base64;
             }
         }
 
-        if (recursive)
-        {
-            auto parentProcess = getPpid(pid);
-            if (parentProcess)
-            {
-                auto recursiveResult = getIcon(*parentProcess, false);
-                if (recursiveResult)
-                {
-                    return recursiveResult;
-                }
-            }
-        }
-
-        Fancy::fancy.logTime().warning() << "Could not find proccess with id " >> pid << std::endl;
         return std::nullopt;
     }
+
+    std::optional<std::string> IconFetcher::getIconForApp(int pid, [[maybe_unused]] const std::string &application,
+                                                          [[maybe_unused]] const std::string &displayName)
+    {
+        return getIcon(pid);
+    }
+#endif
 } // namespace Soundux::Objects
 #endif

@@ -18,6 +18,7 @@ namespace Soundux
         struct IconRecordingApp : public RecordingApp
         {
             std::string appIcon;
+            bool isActive = true;
             IconRecordingApp(const RecordingApp &);
             ~IconRecordingApp() override = default;
         };
@@ -71,6 +72,7 @@ namespace Soundux
 
           protected:
             virtual std::vector<Tab> addTab();
+            virtual std::vector<Tab> addTabFromPath(const std::string &);
             virtual std::vector<Tab> removeTab(const std::uint32_t &);
             virtual std::optional<Tab> refreshTab(const std::uint32_t &);
             virtual std::vector<Tab> changeTabOrder(const std::vector<int> &);
