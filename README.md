@@ -6,9 +6,9 @@
 
 This is made by ChatGPT Codex. I made it for my own personal use and for people who were interested in atleast somewhat working soundux.
 
-The webview is changed to Qt WebEngine and native wayland works better now.
-Application can stream right to microphone, without having to deal with audio devices each time
-The app automatically refreshes the applications and can remember them
+The UI uses native Qt 6 Widgets (`qt6-base`, `qt6-svg`) with native Wayland support.
+Application audio can stream right to your microphone, without having to deal with audio devices each time.
+The app automatically monitors applications via PipeWire events and remembers output selections.
 
 ⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️⚠️
 
@@ -84,10 +84,9 @@ These are required to run the program
 ## 🐧 Linux
 Please refer to your distro instructions on how to install
 - [pulseaudio](https://gitlab.freedesktop.org/pulseaudio/pulseaudio) / [pipewire](https://pipewire.org/) >= 0.3.26
-- Qt 6 WebEngine and Qt 6 WebChannel
-- X11 libraries for legacy X11 support
-- Libwnck3 (optional, X11 icon support)
-- libappindicator3 (optional, tray support where available)
+- Qt 6 Base and Qt 6 SVG
+- X11 libraries (`libx11`, `libxi`, `libxtst`) for legacy X11 hotkey/PTT support
+- OpenSSL
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) or [youtube-dl](https://youtube-dl.org/) & [ffmpeg](https://www.ffmpeg.org/) (optional, for downloader support)
 
 # 📥 Installation
@@ -108,25 +107,23 @@ Prebuilt release packages currently target pacman/Arch only. Build from source i
 ## 🔗 Build Dependencies
 
 ### 🐧 Linux
-- Qt 6 Base, WebEngine, and WebChannel development files
+- Qt 6 Base development files (plus Qt 6 SVG at runtime for themed SVG icons)
 - PulseAudio development headers
 - PipeWire development headers
-- X11 client-side development headers
-- GTK3 development headers
-- libappindicator3 development headers
+- X11 (`libx11`, `libxi`, `libxtst`) development headers
 - OpenSSL development headers
 - G++ >= 9
   - Some distros still have G++ versions < 9 in their repos, using them will result in a build failure (for more information refer to [#71](https://github.com/Soundux/Soundux/issues/71)).
 
 #### <img src="https://www.vectorlogo.zone/logos/debian/debian-icon.svg" height="20"/> Debian / <img src="https://www.vectorlogo.zone/logos/ubuntu/ubuntu-icon.svg" height="20"/> Ubuntu and derivatives
 ```sh
-sudo apt install git build-essential cmake qt6-base-dev qt6-base-dev-tools qt6-webengine-dev qt6-webengine-dev-tools qt6-webchannel-dev libx11-dev libxi-dev libgtk-3-dev libwnck-3-dev libappindicator3-dev libssl-dev libpulse-dev libpipewire-0.3-dev
+sudo apt install git build-essential cmake qt6-base-dev qt6-base-dev-tools qt6-svg-plugins libx11-dev libxi-dev libxtst-dev libssl-dev libpulse-dev libpipewire-0.3-dev
 ```
 > If you're on Ubuntu 20.04 or lower you might have to add the PipeWire PPA:
 > `sudo add-apt-repository ppa:pipewire-debian/pipewire-upstream`
 #### <img src="https://www.vectorlogo.zone/logos/getfedora/getfedora-icon.svg" height="20"> Fedora and derivatives
 ```sh
-sudo dnf install git cmake gcc-c++ qt6-qtbase-devel qt6-qtwebengine-devel qt6-qtwebchannel-devel libXi-devel gtk3-devel libwnck3-devel libappindicator-gtk3-devel openssl-devel pulseaudio-libs-devel pipewire-devel
+sudo dnf install git cmake gcc-c++ qt6-qtbase-devel qt6-qtsvg libXi-devel libXtst-devel openssl-devel pulseaudio-libs-devel pipewire-devel
 ```
 
 ## 👷 Build

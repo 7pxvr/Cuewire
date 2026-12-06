@@ -27,7 +27,7 @@ jobs:
       - name: Install system dependencies
         run: |
           pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed base-devel brotli cmake git gtk3 hicolor-icon-theme libappindicator-gtk3 libpulse libwnck3 libx11 libxi libxtst ninja openssl pipewire pkgconf qt6-base qt6-webchannel qt6-webengine zlib
+          pacman -S --noconfirm --needed base-devel brotli cmake git hicolor-icon-theme libpulse libx11 libxi libxtst ninja openssl pipewire pkgconf qt6-base qt6-svg zlib
 
       - name: Checkout
         uses: actions/checkout@v4
