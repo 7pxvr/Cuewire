@@ -72,19 +72,22 @@ namespace Soundux
             friend class AudioBackend;
 
           private:
-            pw_core *core;
-            pw_main_loop *loop;
-            pw_context *context;
-            pw_registry *registry;
+            pw_core *core = nullptr;
+            pw_main_loop *loop = nullptr;
+            pw_context *context = nullptr;
+            pw_registry *registry = nullptr;
             pw_metadata *metadata = nullptr;
+            std::uint32_t metadataGlobalId = 0;
+            pw_proxy *nullSinkProxy = nullptr;
             std::uint32_t version = 0;
             std::string defaultMicrophone;
             std::string defaultMicrophoneBeforeSoundux;
 
-            spa_hook registryListener;
-            pw_registry_events registryEvents;
-            spa_hook metadataListener;
-            pw_metadata_events metadataEvents;
+            spa_hook registryListener{};
+            bool registryListenerAdded = false;
+            pw_registry_events registryEvents{};
+            spa_hook metadataListener{};
+            pw_metadata_events metadataEvents{};
             bool usingSounduxAsDefaultSource = false;
             bool graphChanged = false;
 
@@ -97,7 +100,8 @@ namespace Soundux
             void onCoreInfo(const pw_core_info *);
 
           private:
-            std::recursive_mutex pipewireMutex;
+            mutable std::recursive_mutex pipewireMutex;
+            std::map<std::uint32_t, pw_proxy *> linkProxies;
             std::map<std::string, std::map<std::uint32_t, std::uint32_t>> soundInputLinks;
             std::map<std::string, std::vector<std::uint32_t>> passthroughLinks;
 
@@ -116,6 +120,7 @@ namespace Soundux
 
           public:
             PipeWire() = default;
+            ~PipeWire() override { destroy(); }
             void destroy() override;
 
             bool useAsDefault() override;

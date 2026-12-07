@@ -1,6 +1,7 @@
 #pragma once
 #include "objects.hpp"
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -18,6 +19,7 @@ namespace Soundux
             template <typename, typename> friend struct nlohmann::adl_serializer;
 
           private:
+            mutable std::recursive_mutex tabsMutex;
             std::vector<Tab> tabs;
 
           public:
@@ -39,6 +41,11 @@ namespace Soundux
             std::vector<Sound> getFavorites();
             std::vector<std::uint32_t> getFavoriteIds();
             void markFavorite(const std::uint32_t &, bool);
+
+            Data() = default;
+            Data(const Data &other);
+            Data(Data &&other) noexcept;
+            Data &operator=(Data &&other) noexcept;
 
             void set(const Data &other);
             Data &operator=(const Data &other) = delete;

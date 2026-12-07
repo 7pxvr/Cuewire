@@ -44,6 +44,7 @@ bool Soundux::PulseApi::setup()
     load(context_unload_module);
     load(context_get_state);
     load(operation_get_state);
+    load(operation_unref);
     return true;
 #else
     auto *libpulse = dlopen("libpulse.so.0", RTLD_LAZY);
@@ -79,6 +80,7 @@ bool Soundux::PulseApi::setup()
             load(context_unload_module);
             load(context_get_state);
             load(operation_get_state);
+            load(operation_unref);
             return true;
         }
         catch (std::exception &e)

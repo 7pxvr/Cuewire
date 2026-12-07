@@ -10,8 +10,10 @@
 #include <core/objects/data.hpp>
 #include <core/objects/objects.hpp>
 #include <core/objects/settings.hpp>
-#include <guard.hpp>
 #include <helper/icons/icons.hpp>
+#if defined(__linux__)
+#include <helper/misc/single_instance.hpp>
+#endif
 #include <helper/queue/queue.hpp>
 #include <helper/ytdl/youtube-dl.hpp>
 #include <memory>
@@ -37,7 +39,9 @@ namespace Soundux
         inline Objects::Settings gSettings;
         inline std::unique_ptr<Objects::Window> gGui;
 
-        inline std::shared_ptr<guardpp::guard> gGuard;
+#if defined(__linux__)
+        inline std::unique_ptr<Helpers::SingleInstance> gSingleInstance;
+#endif
 
         /* Allows for fast & easy sound access, is populated on start up */
         inline sxl::var_guard<std::map<std::uint32_t, std::reference_wrapper<Objects::Sound>>> gSounds;

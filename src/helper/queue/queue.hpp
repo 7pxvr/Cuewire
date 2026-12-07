@@ -16,7 +16,7 @@ namespace Soundux
             std::mutex queueMutex;
 
             std::condition_variable cv;
-            std::atomic<bool> stop;
+            std::atomic<bool> stop{false};
             std::thread handler;
 
           private:
@@ -26,6 +26,7 @@ namespace Soundux
             Queue();
             ~Queue();
 
+            void shutdown();
             void push_unique(std::uint64_t, std::function<void()>);
         };
     } // namespace Objects

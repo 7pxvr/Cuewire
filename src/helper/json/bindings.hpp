@@ -35,11 +35,15 @@ namespace nlohmann
                 j = nullptr;
             }
         }
-        static void from_json(const json &j, const std::optional<T> &obj)
+        static void from_json(const json &j, std::optional<T> &obj)
         {
             if (!j.is_null())
             {
                 obj = j.get<T>();
+            }
+            else
+            {
+                obj = std::nullopt;
             }
         }
     }; // namespace nlohmann
@@ -57,6 +61,9 @@ namespace nlohmann
                 {"isFavorite", obj.isFavorite},
                 {"localVolume", obj.localVolume},
                 {"remoteVolume", obj.remoteVolume},
+                {"startMs", obj.startMs},
+                {"endMs", obj.endMs},
+                {"loudnessDb", obj.loudnessDb},
                 {"modifiedDate", obj.modifiedDate},
             };
         }
@@ -71,19 +78,25 @@ namespace nlohmann
             {
                 j.at("isFavorite").get_to(obj.isFavorite);
             }
-            if (j.find("localVolume") != j.end())
+            if (j.find("localVolume") != j.end() && j.at("localVolume").is_number())
             {
-                if (j.at("localVolume").is_number())
-                {
-                    obj.localVolume = j.at("localVolume").get<int>();
-                }
+                obj.localVolume = j.at("localVolume").get<int>();
             }
-            if (j.find("remoteVolume") != j.end())
+            if (j.find("remoteVolume") != j.end() && j.at("remoteVolume").is_number())
             {
-                if (j.at("remoteVolume").is_number())
-                {
-                    obj.remoteVolume = j.at("remoteVolume").get<int>();
-                }
+                obj.remoteVolume = j.at("remoteVolume").get<int>();
+            }
+            if (j.find("startMs") != j.end() && j.at("startMs").is_number())
+            {
+                obj.startMs = j.at("startMs").get<std::uint64_t>();
+            }
+            if (j.find("endMs") != j.end() && j.at("endMs").is_number())
+            {
+                obj.endMs = j.at("endMs").get<std::uint64_t>();
+            }
+            if (j.find("loudnessDb") != j.end() && j.at("loudnessDb").is_number())
+            {
+                obj.loudnessDb = j.at("loudnessDb").get<float>();
             }
         }
     };
@@ -107,7 +120,7 @@ namespace nlohmann
                 {"sound", obj.sound},           {"id", obj.id},
                 {"length", obj.length},         {"paused", obj.paused.load()},
                 {"lengthInMs", obj.lengthInMs}, {"repeat", obj.repeat.load()},
-                {"readFrames", obj.readFrames}, {"readInMs", obj.readInMs.load()},
+                {"readFrames", obj.readFrames.load()}, {"readInMs", obj.readInMs.load()},
             };
         }
         static void from_json(const json &j, Soundux::Objects::PlayingSound &obj)
@@ -115,7 +128,7 @@ namespace nlohmann
             j.at("id").get_to(obj.id);
             j.at("sound").get_to(obj.sound);
             j.at("length").get_to(obj.length);
-            j.at("readFrames").get_to(obj.readFrames);
+            obj.readFrames.store(j.at("readFrames").get<std::uint64_t>());
             j.at("lengthInMs").get_to(obj.lengthInMs);
 
             obj.paused.store(j.at("paused").get<bool>());
@@ -134,7 +147,14 @@ namespace nlohmann
                 {"language", obj.language},
                 {"disabledApplications", obj.disabledApplications},
                 {"stopHotkey", obj.stopHotkey},
+                {"randomHotkey", obj.randomHotkey},
                 {"syncVolumes", obj.syncVolumes},
+                {"localMuted", obj.localMuted},
+                {"remoteMuted", obj.remoteMuted},
+                {"playbackMode", obj.playbackMode},
+                {"sequenceMode", obj.sequenceMode},
+                {"normalizeVolume", obj.normalizeVolume},
+                {"normalizeTargetDb", obj.normalizeTargetDb},
                 {"selectedTab", obj.selectedTab},
                 {"localVolume", obj.localVolume},
                 {"remoteVolume", obj.remoteVolume},
@@ -155,25 +175,31 @@ namespace nlohmann
 
         template <typename T> static void get_to_safe(const json &j, const std::string &key, T &member) noexcept
         {
-            if (j.find(key) != j.end())
+            try
             {
-                if constexpr (Soundux::traits::is_optional<T>::value)
+                if (j.find(key) != j.end())
                 {
-                    if (j.at(key).type_name() == nlohmann::basic_json(typename T::value_type{}).type_name())
+                    if constexpr (Soundux::traits::is_optional<T>::value)
                     {
-                        if (!j.at(key).is_null())
+                        if (j.at(key).type_name() == nlohmann::basic_json(typename T::value_type{}).type_name())
                         {
-                            member = j.at(key).get<typename T::value_type>();
+                            if (!j.at(key).is_null())
+                            {
+                                member = j.at(key).get<typename T::value_type>();
+                            }
+                        }
+                    }
+                    else
+                    {
+                        if (j.at(key).type_name() == nlohmann::basic_json(T{}).type_name())
+                        {
+                            j.at(key).get_to(member);
                         }
                     }
                 }
-                else
-                {
-                    if (j.at(key).type_name() == nlohmann::basic_json(T{}).type_name())
-                    {
-                        j.at(key).get_to(member);
-                    }
-                }
+            }
+            catch (...)
+            {
             }
         }
 
@@ -185,9 +211,16 @@ namespace nlohmann
             get_to_safe(j, "viewMode", obj.viewMode);
             get_to_safe(j, "disabledApplications", obj.disabledApplications);
             get_to_safe(j, "stopHotkey", obj.stopHotkey);
+            get_to_safe(j, "randomHotkey", obj.randomHotkey);
             get_to_safe(j, "localVolume", obj.localVolume);
             get_to_safe(j, "selectedTab", obj.selectedTab);
             get_to_safe(j, "syncVolumes", obj.syncVolumes);
+            get_to_safe(j, "localMuted", obj.localMuted);
+            get_to_safe(j, "remoteMuted", obj.remoteMuted);
+            get_to_safe(j, "playbackMode", obj.playbackMode);
+            get_to_safe(j, "sequenceMode", obj.sequenceMode);
+            get_to_safe(j, "normalizeVolume", obj.normalizeVolume);
+            get_to_safe(j, "normalizeTargetDb", obj.normalizeTargetDb);
             get_to_safe(j, "audioBackend", obj.audioBackend);
             get_to_safe(j, "remoteVolume", obj.remoteVolume);
             get_to_safe(j, "deleteToTrash", obj.deleteToTrash);
@@ -273,6 +306,11 @@ namespace nlohmann
     {
         static void to_json(json &j, const std::shared_ptr<Soundux::Objects::IconRecordingApp> &obj)
         {
+            if (!obj)
+            {
+                j = nullptr;
+                return;
+            }
             j = {
                 {"name", obj->name},
                 {"appIcon", obj->appIcon},
@@ -293,6 +331,11 @@ namespace nlohmann
     {
         static void to_json(json &j, const std::shared_ptr<Soundux::Objects::IconPlaybackApp> &obj)
         {
+            if (!obj)
+            {
+                j = nullptr;
+                return;
+            }
             j = {
                 {"name", obj->name},
                 {"appIcon", obj->appIcon},

@@ -30,9 +30,13 @@ int main(int argc, char **arguments)
     auto **arguments = CommandLineToArgvW(GetCommandLineW(), &argc);
 
     std::vector<std::string> args;
-    for (int i = 0; argc > i; i++)
+    if (arguments)
     {
-        args.emplace_back(Soundux::Helpers::narrow(arguments[i]));
+        for (int i = 0; argc > i; i++)
+        {
+            args.emplace_back(Soundux::Helpers::narrow(arguments[i]));
+        }
+        LocalFree(arguments);
     }
 #else
     std::vector<std::string> args(reinterpret_cast<char **>(arguments), reinterpret_cast<char **>(arguments) + argc);
@@ -42,9 +46,10 @@ int main(int argc, char **arguments)
     if (std::getenv("SOUNDUX_DEBUG")) // NOLINT
     {
         AllocConsole();
-        freopen_s(reinterpret_cast<FILE **>(stdin), "CONIN$", "r", stdin);
-        freopen_s(reinterpret_cast<FILE **>(stderr), "CONOUT$", "w", stderr);
-        freopen_s(reinterpret_cast<FILE **>(stdout), "CONOUT$", "w", stdout);
+        FILE *fp = nullptr;
+        freopen_s(&fp, "CONIN$", "r", stdin);
+        freopen_s(&fp, "CONOUT$", "w", stderr);
+        freopen_s(&fp, "CONOUT$", "w", stdout);
 
         DWORD lMode = 0;
         HANDLE hStdout = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -58,7 +63,6 @@ int main(int argc, char **arguments)
     }
 
     backward::SignalHandling crashHandler;
-    gGuard = std::make_shared<guardpp::guard>("soundux-guard");
 
     if (std::find(args.begin(), args.end(), "--help") != args.end() ||
         std::find(args.begin(), args.end(), "-h") != args.end())
@@ -66,27 +70,19 @@ int main(int argc, char **arguments)
         Fancy::fancy.message() << "Soundux usage" << std::endl;
         Fancy::fancy.message() << "  -h --help        description of launch arguments" << std::endl;
         Fancy::fancy.message() << "  --hidden         start application hidden to taskbar" << std::endl;
-        Fancy::fancy.message() << "  --reset-mutex    fix 'Another instance is already running! error'" << std::endl;
+        Fancy::fancy.message() << "  --reset-mutex    reset stale single-instance socket" << std::endl;
         return 0;
     }
 
-    if (std::find(args.begin(), args.end(), "--reset-mutex") != args.end())
+#if defined(__linux__)
+    const bool resetInstance = std::find(args.begin(), args.end(), "--reset-mutex") != args.end();
+    gSingleInstance = std::make_unique<Soundux::Helpers::SingleInstance>();
+    if (!gSingleInstance->acquire(resetInstance))
     {
-        gGuard->reset();
-        gGuard.reset();
-        gGuard = std::make_shared<guardpp::guard>("soundux-guard");
+        Fancy::fancy.logTime().message() << "Soundux is already running - focusing existing window" << std::endl;
+        return 0;
     }
-
-    if (auto other_instance = gGuard->other_instance(); other_instance.has_value() && other_instance.value())
-    {
-        Fancy::fancy.logTime().failure() << "Another Instance is already running!" << std::endl;
-        return 1;
-    }
-    else if (!other_instance.has_value()) // NOLINT
-    {
-        Fancy::fancy.logTime().warning() << "Failed to check for other instances: " << other_instance.error()
-                                         << std::endl;
-    }
+#endif
 
     gConfig.load();
     gData.set(gConfig.data);
@@ -131,6 +127,9 @@ int main(int argc, char **arguments)
 
     gGui->mainLoop();
 
+    gHotKeys.stop();
+    gYtdl.killDownload();
+    gQueue.shutdown();
     gAudio.destroy();
 #if defined(__linux__)
     if (gAudioBackend)
@@ -148,6 +147,9 @@ int main(int argc, char **arguments)
     }
     gConfig.save();
     gGui.reset();
+#if defined(__linux__)
+    gSingleInstance.reset();
+#endif
 
     return 0;
 }

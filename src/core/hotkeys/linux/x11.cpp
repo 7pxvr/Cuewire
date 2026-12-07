@@ -71,7 +71,8 @@ namespace Soundux
 {
 namespace Objects
 {
-    Display *display;
+    Display *display = nullptr;
+    std::mutex displayMutex;
 
     constexpr auto portalService = "org.freedesktop.portal.Desktop";
     constexpr auto portalPath = "/org/freedesktop/portal/desktop";
@@ -135,8 +136,14 @@ namespace Objects
 
             if (!completed)
             {
+                QMetaObject::Connection quitConn;
+                if (auto *app = QCoreApplication::instance())
+                {
+                    quitConn = connect(app, &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
+                }
                 QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
                 loop.exec();
+                disconnect(quitConn);
             }
 
             disconnectCurrent();
@@ -487,6 +494,7 @@ namespace Objects
                 };
 
                 addShortcut(QStringLiteral("stop"), "Stop all sounds", Globals::gSettings.stopHotkey);
+                addShortcut(QStringLiteral("random"), "Play random sound", Globals::gSettings.randomHotkey);
 
                 {
                     auto scopedSounds = Globals::gSounds.scoped();
@@ -558,25 +566,27 @@ namespace Objects
                 return;
             }
 
-            for (const auto &key : actionKeys.at(shortcutId))
+            if (shortcutId == QLatin1String("stop"))
             {
-                owner->onKeyDown(key);
+                owner->triggerStopHotkey();
+            }
+            else if (shortcutId == QLatin1String("random"))
+            {
+                owner->triggerRandomHotkey();
+            }
+            else if (shortcutId.startsWith(QLatin1String("sound_")))
+            {
+                bool ok = false;
+                const auto soundId = shortcutId.mid(6).toUInt(&ok);
+                if (ok)
+                {
+                    owner->triggerSoundHotkey(soundId);
+                }
             }
         }
 
-        void onDeactivated(const QDBusObjectPath &session, const QString &shortcutId, qulonglong,
-                           const QVariantMap &)
+        void onDeactivated(const QDBusObjectPath &, const QString &, qulonglong, const QVariantMap &)
         {
-            if (session.path() != sessionHandle.path() || !actionKeys.count(shortcutId))
-            {
-                return;
-            }
-
-            const auto &keys = actionKeys.at(shortcutId);
-            for (auto it = keys.rbegin(); it != keys.rend(); ++it)
-            {
-                owner->onKeyUp(*it);
-            }
         }
     };
 
@@ -647,6 +657,9 @@ namespace Objects
             return;
         }
 
+        static std::once_flag xThreadsOnce;
+        std::call_once(xThreadsOnce, []() { XInitThreads(); });
+
         auto *displayenv = std::getenv("DISPLAY"); // NOLINT
         auto *x11Display = XOpenDisplay(displayenv);
 
@@ -663,16 +676,24 @@ namespace Objects
         {
             Fancy::fancy.logTime().message() << "Using DISPLAY " << displayenv << std::endl;
         }
-        display = x11Display;
+        {
+            std::lock_guard dlock(displayMutex);
+            display = x11Display;
+        }
 
         int major_op = 0, event_rtn = 0, ext_rtn = 0;
-        if (!XQueryExtension(display, "XInputExtension", &major_op, &event_rtn, &ext_rtn))
+        if (!XQueryExtension(x11Display, "XInputExtension", &major_op, &event_rtn, &ext_rtn))
         {
             Fancy::fancy.logTime().failure() << "Failed to find XInputExtension" << std::endl;
+            {
+                std::lock_guard dlock(displayMutex);
+                display = nullptr;
+            }
+            XCloseDisplay(x11Display);
             return;
         }
 
-        ::Window root = DefaultRootWindow(display); // NOLINT
+        ::Window root = DefaultRootWindow(x11Display); // NOLINT
 
         XIEventMask mask;
         mask.deviceid = XIAllMasterDevices;
@@ -683,54 +704,66 @@ namespace Objects
         XISetMask(mask.mask, XI_RawKeyRelease);
         XISetMask(mask.mask, XI_RawButtonPress);
         XISetMask(mask.mask, XI_RawButtonRelease);
-        XISelectEvents(display, root, &mask, 1);
+        XISelectEvents(x11Display, root, &mask, 1);
 
-        XSync(display, 0);
+        XSync(x11Display, 0);
         free(mask.mask);
 
         while (!kill)
         {
-            if (XPending(display) != 0)
+            if (XPending(x11Display) != 0)
             {
                 XEvent event;
-                XNextEvent(display, &event);
+                XNextEvent(x11Display, &event);
                 auto *cookie = reinterpret_cast<XGenericEventCookie *>(&event.xcookie);
 
-                if (XGetEventData(display, cookie) && cookie->type == GenericEvent && cookie->extension == major_op &&
-                    (cookie->evtype == XI_RawKeyPress || cookie->evtype == XI_RawKeyRelease ||
-                     cookie->evtype == XI_RawButtonPress || cookie->evtype == XI_RawButtonRelease))
+                if (XGetEventData(x11Display, cookie))
                 {
-                    auto *data = reinterpret_cast<XIRawEvent *>(cookie->data);
-                    auto key = data->detail;
-
-                    if (key == 1)
-                        continue;
-
-                    if (cookie->evtype == XI_RawKeyPress || cookie->evtype == XI_RawButtonPress)
+                    if (cookie->type == GenericEvent && cookie->extension == major_op &&
+                        (cookie->evtype == XI_RawKeyPress || cookie->evtype == XI_RawKeyRelease ||
+                         cookie->evtype == XI_RawButtonPress || cookie->evtype == XI_RawButtonRelease))
                     {
-                        onKeyDown(key);
+                        auto *data = reinterpret_cast<XIRawEvent *>(cookie->data);
+                        auto key = data->detail;
+
+                        if (key != 1)
+                        {
+                            if (cookie->evtype == XI_RawKeyPress || cookie->evtype == XI_RawButtonPress)
+                            {
+                                onKeyDown(key);
+                            }
+                            else if (cookie->evtype == XI_RawKeyRelease || cookie->evtype == XI_RawButtonRelease)
+                            {
+                                onKeyUp(key);
+                            }
+                        }
                     }
-                    else if (cookie->evtype == XI_RawKeyRelease || cookie->evtype == XI_RawButtonRelease)
-                    {
-                        onKeyUp(key);
-                    }
+                    XFreeEventData(x11Display, cookie);
                 }
             }
             else
             {
-                std::this_thread::sleep_for(100ms);
+                std::this_thread::sleep_for(50ms);
             }
         }
+
+        {
+            std::lock_guard dlock(displayMutex);
+            display = nullptr;
+        }
+        XCloseDisplay(x11Display);
     }
 
     std::string Hotkeys::getKeyName(const int &key)
     {
+        if (Helpers::isWaylandSession())
+        {
+            return getQtKeyName(key);
+        }
+
+        std::lock_guard dlock(displayMutex);
         if (!display)
         {
-            if (Helpers::isWaylandSession())
-            {
-                return getQtKeyName(key);
-            }
             return "KEY_" + std::to_string(key);
         }
 
@@ -766,30 +799,40 @@ namespace Objects
 
     void Hotkeys::pressKeys(const std::vector<int> &keys)
     {
+        std::lock_guard dlock(displayMutex);
         if (!display)
         {
             return;
         }
 
-        keysToPress = keys;
+        {
+            std::lock_guard klock(keysMutex);
+            keysToPress = keys;
+        }
         for (const auto &key : keys)
         {
             XTestFakeKeyEvent(display, key, True, 0);
         }
+        XFlush(display);
     }
 
     void Hotkeys::releaseKeys(const std::vector<int> &keys)
     {
+        std::lock_guard dlock(displayMutex);
         if (!display)
         {
             return;
         }
 
-        keysToPress.clear();
+        {
+            std::lock_guard klock(keysMutex);
+            keysToPress.clear();
+        }
         for (const auto &key : keys)
         {
             XTestFakeKeyEvent(display, key, False, 0);
         }
+        XFlush(display);
     }
 
     void Hotkeys::refreshWaylandGlobalShortcuts()

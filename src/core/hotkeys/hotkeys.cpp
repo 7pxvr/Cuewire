@@ -21,26 +21,41 @@ namespace Soundux
     {
         void Hotkeys::init()
         {
+            if (listener.joinable())
+            {
+                return;
+            }
+            kill = false;
             listener = std::thread([this] { listen(); });
         }
         void Hotkeys::shouldNotify(bool status)
         {
+            std::lock_guard lock(keysMutex);
             pressedKeys.clear();
             notify = status;
         }
         void Hotkeys::onKeyUp(int key)
         {
-            if (notify && !pressedKeys.empty() &&
-                std::find(pressedKeys.begin(), pressedKeys.end(), key) != pressedKeys.end())
+            std::vector<int> recorded;
             {
-                Globals::gGui->onHotKeyReceived(pressedKeys);
-                pressedKeys.clear();
+                std::lock_guard lock(keysMutex);
+                if (notify && !pressedKeys.empty() &&
+                    std::find(pressedKeys.begin(), pressedKeys.end(), key) != pressedKeys.end())
+                {
+                    recorded = pressedKeys;
+                    pressedKeys.clear();
+                }
+                else
+                {
+                    pressedKeys.erase(std::remove_if(pressedKeys.begin(), pressedKeys.end(),
+                                                     [key](const auto &item) { return key == item; }),
+                                      pressedKeys.end());
+                    return;
+                }
             }
-            else
+            if (!recorded.empty() && Globals::gGui)
             {
-                pressedKeys.erase(std::remove_if(pressedKeys.begin(), pressedKeys.end(),
-                                                 [key](const auto &item) { return key == item; }),
-                                  pressedKeys.end());
+                Globals::gGui->onHotKeyReceived(recorded);
             }
         }
         bool isCloseMatch(const std::vector<int> &pressedKeys, const std::vector<int> &keys)
@@ -97,30 +112,76 @@ namespace Soundux
             }
             return rtn;
         }
-        void Hotkeys::onKeyDown(int key)
+        void Hotkeys::triggerStopHotkey()
         {
-            if (std::find(keysToPress.begin(), keysToPress.end(), key) != keysToPress.end())
-            {
-                return;
-            }
-            if (std::find(pressedKeys.begin(), pressedKeys.end(), key) == pressedKeys.end())
-            {
-                pressedKeys.emplace_back(key);
-            }
-            else
-            {
-                return;
-            }
-
-            if (notify)
-            {
-                return;
-            }
-
-            if (!Globals::gSettings.stopHotkey.empty() && (pressedKeys == Globals::gSettings.stopHotkey ||
-                                                           isCloseMatch(pressedKeys, Globals::gSettings.stopHotkey)))
+            if (Globals::gGui)
             {
                 Globals::gGui->stopSounds();
+            }
+        }
+        void Hotkeys::triggerRandomHotkey()
+        {
+            if (Globals::gGui)
+            {
+                if (auto pSound = Globals::gGui->playRandomSound())
+                {
+                    Globals::gGui->onSoundPlayed(*pSound);
+                }
+            }
+        }
+        void Hotkeys::triggerSoundHotkey(std::uint32_t soundId)
+        {
+            if (Globals::gGui)
+            {
+                if (auto pSound = Globals::gGui->playSound(soundId))
+                {
+                    Globals::gGui->onSoundPlayed(*pSound);
+                }
+            }
+        }
+        void Hotkeys::onKeyDown(int key)
+        {
+            std::vector<int> pressedSnapshot;
+            {
+                std::lock_guard lock(keysMutex);
+                if (std::find(keysToPress.begin(), keysToPress.end(), key) != keysToPress.end())
+                {
+                    return;
+                }
+                if (std::find(pressedKeys.begin(), pressedKeys.end(), key) == pressedKeys.end())
+                {
+                    pressedKeys.emplace_back(key);
+                }
+                else
+                {
+                    return;
+                }
+
+                if (notify)
+                {
+                    return;
+                }
+                pressedSnapshot = pressedKeys;
+            }
+
+            if (!Globals::gGui)
+            {
+                return;
+            }
+
+            const auto stopKeys = Globals::gSettings.stopHotkey;
+            if (!stopKeys.empty() && (pressedSnapshot == stopKeys || isCloseMatch(pressedSnapshot, stopKeys)))
+            {
+                Globals::gGui->stopSounds();
+                return;
+            }
+            const auto randomKeys = Globals::gSettings.randomHotkey;
+            if (!randomKeys.empty() && (pressedSnapshot == randomKeys || isCloseMatch(pressedSnapshot, randomKeys)))
+            {
+                if (auto pSound = Globals::gGui->playRandomSound())
+                {
+                    Globals::gGui->onSoundPlayed(*pSound);
+                }
                 return;
             }
 
@@ -131,21 +192,21 @@ namespace Soundux
                 if (Globals::gData.isOnFavorites)
                 {
                     auto sounds = Globals::gData.getFavorites();
-                    bestMatch = getBestMatch(sounds, pressedKeys);
+                    bestMatch = getBestMatch(sounds, pressedSnapshot);
                 }
                 else
                 {
                     auto tab = Globals::gData.getTab(Globals::gSettings.selectedTab);
                     if (tab)
                     {
-                        bestMatch = getBestMatch(tab->sounds, pressedKeys);
+                        bestMatch = getBestMatch(tab->sounds, pressedSnapshot);
                     }
                 }
             }
             else
             {
                 auto scopedSounds = Globals::gSounds.scoped();
-                bestMatch = getBestMatch(*scopedSounds, pressedKeys);
+                bestMatch = getBestMatch(*scopedSounds, pressedSnapshot);
             }
 
             if (bestMatch)

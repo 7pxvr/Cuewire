@@ -1,5 +1,7 @@
 #pragma once
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -11,9 +13,10 @@ namespace Soundux
         class Hotkeys
         {
             std::thread listener;
-            std::atomic<bool> kill = false;
-            std::atomic<bool> notify = false;
+            std::atomic<bool> kill{false};
+            std::atomic<bool> notify{false};
 
+            mutable std::recursive_mutex keysMutex;
             std::vector<int> pressedKeys;
             std::vector<int> keysToPress;
 #if defined(_WIN32)
@@ -25,12 +28,20 @@ namespace Soundux
             void listen();
 
           public:
+            ~Hotkeys()
+            {
+                stop();
+            }
             void init();
             void stop();
             void shouldNotify(bool);
 #if defined(__linux__)
             void refreshWaylandGlobalShortcuts();
 #endif
+
+            void triggerStopHotkey();
+            void triggerRandomHotkey();
+            void triggerSoundHotkey(std::uint32_t soundId);
 
             void onKeyUp(int);
             void onKeyDown(int);

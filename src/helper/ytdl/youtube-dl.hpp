@@ -1,7 +1,8 @@
 #pragma once
+#include <atomic>
 #include <json.hpp>
+#include <mutex>
 #include <optional>
-#include <process.hpp>
 #include <regex>
 #include <string>
 
@@ -14,7 +15,8 @@ namespace Soundux
             bool isAvailable = false;
             std::string downloaderBinary = "youtube-dl";
             static const std::regex urlRegex;
-            std::optional<TinyProcessLib::Process> currentDownload;
+            std::atomic<std::uint64_t> cancelGeneration{0};
+            std::mutex downloadMutex;
 
           public:
             void setup();

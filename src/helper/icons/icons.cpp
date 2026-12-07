@@ -5,6 +5,7 @@
 #include <fstream>
 #include <helper/audio/linux/app_name.hpp>
 #include <helper/misc/misc.hpp>
+#include <sstream>
 
 #if defined(SOUNDUX_UI_QT)
 #include <QGuiApplication>
@@ -71,35 +72,21 @@ namespace Soundux::Objects
     std::optional<int> IconFetcher::getPpid(int pid)
     {
         auto path = "/proc/" + std::to_string(pid) + "/stat";
-        if (std::filesystem::exists(path))
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec))
         {
             std::ifstream stat(path);
             std::string line;
             std::getline(stat, line);
-            if (!line.empty())
+            const auto rparen = line.rfind(')');
+            if (rparen != std::string::npos)
             {
-                std::string ppid;
-                std::uint8_t spaces = 0;
-
-                for (const auto &character : line)
+                std::istringstream iss(line.substr(rparen + 1));
+                std::string state;
+                int ppid = 0;
+                if (iss >> state >> ppid)
                 {
-                    if (character == ' ')
-                    {
-                        spaces++;
-                    }
-                    else if (spaces == 3)
-                    {
-                        ppid += character;
-                    }
-                    else if (spaces > 3)
-                    {
-                        break;
-                    }
-                }
-
-                if (!ppid.empty())
-                {
-                    return std::stoi(ppid);
+                    return ppid;
                 }
             }
         }
@@ -172,7 +159,7 @@ namespace Soundux::Objects
             }
         }
 
-        if (!cacheKey.empty())
+        if (!cacheKey.empty() && pid > 0 && QGuiApplication::instance())
         {
             appIconCache.emplace(cacheKey, "");
         }

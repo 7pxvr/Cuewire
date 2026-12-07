@@ -12,6 +12,7 @@
 
 class QCheckBox;
 class QComboBox;
+class QDoubleSpinBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -100,7 +101,7 @@ namespace Soundux::Objects
         bool busy = false;
         QString pendingTitle;
 
-        void setBusy(bool state);
+        void setBusy(bool state, bool cancellable = false);
 
       public:
         explicit DownloaderDialog(QtWindow *owner, QWidget *parent = nullptr);
@@ -122,10 +123,15 @@ namespace Soundux::Objects
         QCheckBox *useDefaultCheck = nullptr;
         QCheckBox *mutePlaybackCheck = nullptr;
         QCheckBox *allowOverlapCheck = nullptr;
+        QCheckBox *normalizeCheck = nullptr;
+        QDoubleSpinBox *targetDbSpin = nullptr;
+        QPushButton *calibrateMicBtn = nullptr;
+        QPushButton *analyzeAllBtn = nullptr;
         QCheckBox *tabHotkeysCheck = nullptr;
         QCheckBox *minimizeTrayCheck = nullptr;
         QCheckBox *deleteTrashCheck = nullptr;
         QPushButton *stopHotkeyBtn = nullptr;
+        QPushButton *randomHotkeyBtn = nullptr;
         QPushButton *pttKeysBtn = nullptr;
 
         void syncFromGlobal();

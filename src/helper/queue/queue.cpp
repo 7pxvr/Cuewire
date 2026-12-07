@@ -8,34 +8,54 @@ namespace Soundux::Objects
         while (!stop)
         {
             cv.wait(lock, [&]() { return !queue.empty() || stop; });
-            while (!queue.empty())
+            while (!stop && !queue.empty())
             {
-                auto front = std::move(*queue.begin());
+                auto it = queue.begin();
+                auto fn = std::move(it->second);
+                queue.erase(it);
 
                 lock.unlock();
-                front.second();
+                try
+                {
+                    if (fn)
+                    {
+                        fn();
+                    }
+                }
+                catch (...)
+                {
+                }
                 lock.lock();
-
-                queue.erase(front.first);
             }
         }
     }
 
     void Queue::push_unique(std::uint64_t id, std::function<void()> function)
     {
+        std::unique_lock lock(queueMutex);
+        if (stop || queue.find(id) != queue.end())
         {
-            std::lock_guard lock(queueMutex);
-            if (queue.find(id) != queue.end())
-            {
-                return;
-            }
+            return;
         }
 
-        std::unique_lock lock(queueMutex);
         queue.emplace(id, std::move(function));
         lock.unlock();
 
         cv.notify_one();
+    }
+
+    void Queue::shutdown()
+    {
+        {
+            std::lock_guard lock(queueMutex);
+            stop = true;
+            queue.clear();
+        }
+        cv.notify_all();
+        if (handler.joinable())
+        {
+            handler.join();
+        }
     }
 
     Queue::Queue()
@@ -44,8 +64,6 @@ namespace Soundux::Objects
     }
     Queue::~Queue()
     {
-        stop = true;
-        cv.notify_all();
-        handler.join();
+        shutdown();
     }
 } // namespace Soundux::Objects

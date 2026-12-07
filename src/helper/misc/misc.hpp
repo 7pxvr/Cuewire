@@ -24,9 +24,11 @@ namespace Soundux
 #endif
         bool deleteFile(const std::string &, bool = true);
 
-        bool run(const std::string &);
-        std::pair<std::string, bool> getResultCompact(const std::string &);
-        std::pair<std::vector<std::string>, bool> getResult(const std::string &);
+        bool run(const std::string &program, const std::vector<std::string> &args = {});
+        std::pair<std::string, bool> getResultCompact(const std::string &program,
+                                                      const std::vector<std::string> &args = {});
+        std::pair<std::vector<std::string>, bool> getResult(const std::string &program,
+                                                            const std::vector<std::string> &args = {});
 
     } // namespace Helpers
 } // namespace Soundux

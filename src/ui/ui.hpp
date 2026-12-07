@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <queue>
+#include <set>
 #include <string>
 #include <var_guard.hpp>
 
@@ -36,6 +37,7 @@ namespace Soundux
 
           protected:
             sxl::var_guard<std::map<std::uint32_t, std::uint32_t>> groupedSounds;
+            sxl::var_guard<std::set<std::uint32_t>> ignoredRemoteIds;
 
             struct
             {
@@ -49,6 +51,11 @@ namespace Soundux
 
           protected:
             virtual void onAllSoundsFinished();
+            virtual void schedulePlaySound(std::uint32_t soundId);
+            bool isGroupedRemoteSound(std::uint32_t playingId);
+            bool hasAnyUnpausedRemoteSound(std::optional<std::uint32_t> ignoreId = std::nullopt) const;
+            bool hasAnyRemotePlayingSound() const;
+            bool hasAnyNonPreviewPlayingSound() const;
 
           protected:
             virtual std::vector<Sound> getTabContent(const Tab &) const;
@@ -80,11 +87,14 @@ namespace Soundux
 
           protected:
             virtual bool toggleSoundPlayback();
-            virtual void stopSounds(bool = false);
+            virtual void stopSounds(bool sync = false, bool includePassthrough = true);
             virtual bool stopSound(const std::uint32_t &);
 
           protected:
             virtual std::optional<PlayingSound> playSound(const std::uint32_t &);
+            virtual std::optional<PlayingSound> playSound(const std::uint32_t &,
+                                                          std::optional<Enums::PlaybackMode> modeOverride);
+            virtual std::optional<PlayingSound> playRandomSound();
             virtual std::optional<PlayingSound> pauseSound(const std::uint32_t &);
             virtual std::optional<PlayingSound> resumeSound(const std::uint32_t &);
             virtual std::optional<PlayingSound> repeatSound(const std::uint32_t &, bool);
@@ -93,6 +103,9 @@ namespace Soundux
             virtual std::optional<Sound> setHotkey(const std::uint32_t &, const std::vector<int> &);
             virtual std::optional<Sound> setCustomLocalVolume(const std::uint32_t &, const std::optional<int> &);
             virtual std::optional<Sound> setCustomRemoteVolume(const std::uint32_t &, const std::optional<int> &);
+            virtual bool renameSound(std::uint32_t id, const std::string &newBaseName);
+            virtual bool setSoundTrim(std::uint32_t id, std::optional<std::uint64_t> startMs,
+                                      std::optional<std::uint64_t> endMs);
 
           public:
             virtual ~Window();

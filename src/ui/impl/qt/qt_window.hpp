@@ -8,7 +8,9 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <ui/ui.hpp>
 #include <vector>
@@ -16,6 +18,7 @@
 class QAction;
 class QApplication;
 class QComboBox;
+class QFileSystemWatcher;
 class QFrame;
 class QHBoxLayout;
 class QLabel;
@@ -37,14 +40,20 @@ namespace Soundux::Objects
 {
     class DownloaderDialog;
     class HotkeyDialog;
+    class HotkeyOverviewDialog;
     class PassthroughDialog;
+    class RecorderDialog;
     class SettingsDialog;
+    class TrimDialog;
 
     class QtWindow : public Window
     {
         friend class SettingsDialog;
         friend class PassthroughDialog;
         friend class DownloaderDialog;
+        friend class HotkeyOverviewDialog;
+        friend class TrimDialog;
+        friend class RecorderDialog;
 
       private:
         struct PlayingRow
@@ -57,16 +66,21 @@ namespace Soundux::Objects
             QToolButton *repeatBtn = nullptr;
             bool paused = false;
             bool repeat = false;
+            bool isLocalOnly = false;
             std::uint32_t soundId = 0;
         };
 
         std::unique_ptr<QApplication> app;
+        mutable std::mutex appMutex;
+        std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
         std::unique_ptr<QMainWindow> mainWindow;
 
         // Toolbar / top controls
         QLineEdit *searchEdit = nullptr;
-        QComboBox *viewModeCombo = nullptr;
+        QToolButton *searchAllTabsBtn = nullptr;
         QComboBox *sortModeCombo = nullptr;
+        QComboBox *viewModeCombo = nullptr;
+        QComboBox *sequenceModeCombo = nullptr;
         QToolButton *favoritesBtn = nullptr;
         QTabBar *tabBar = nullptr;
 
@@ -90,13 +104,19 @@ namespace Soundux::Objects
 
         // Bottom output & volume bar
         QLabel *outputsHeaderLabel = nullptr;
+        QToolButton *defaultMicBtn = nullptr;
+        QComboBox *routingModeCombo = nullptr;
+        QLabel *liveStatusLabel = nullptr;
         QWidget *outputsContainer = nullptr;
         QHBoxLayout *outputsLayout = nullptr;
+        QToolButton *localMuteBtn = nullptr;
         QSlider *localVolSlider = nullptr;
         QLabel *localVolLabel = nullptr;
         QPushButton *syncVolBtn = nullptr;
+        QToolButton *remoteMuteBtn = nullptr;
         QSlider *remoteVolSlider = nullptr;
         QLabel *remoteVolLabel = nullptr;
+        QPushButton *pauseAllBtn = nullptr;
         QPushButton *stopAllBtn = nullptr;
         QLabel *backendStatusLabel = nullptr;
 
@@ -113,16 +133,24 @@ namespace Soundux::Objects
         QPointer<SettingsDialog> settingsDialog;
         QPointer<PassthroughDialog> passthroughDialog;
         QPointer<DownloaderDialog> downloaderDialog;
+        QPointer<HotkeyOverviewDialog> hotkeyOverviewDialog;
+        QPointer<RecorderDialog> recorderDialog;
 
-        // Audio refresh & app-level filters/signals
+        // Audio refresh, folder watching & app-level filters/signals
         QObject *appKeyFilter = nullptr;
+        QObject *middleClickFilter = nullptr;
+        QSocketNotifier *instanceNotifier = nullptr;
         QSocketNotifier *unixSignalNotifier = nullptr;
         QSocketNotifier *pipewireNotifier = nullptr;
         QTimer *audioDebounceTimer = nullptr;
         QTimer *audioFallbackTimer = nullptr;
+        QFileSystemWatcher *tabFolderWatcher = nullptr;
+        QTimer *tabWatchDebounce = nullptr;
+        std::set<std::string> dirtyWatchedPaths;
         std::string audioAppSignature;
 
         std::atomic<bool> shuttingDown = false;
+        bool userDeselectedAllOutputs = false;
         int fakeArgc = 1;
         char fakeArg0[16] = "soundux";
         char *fakeArgv[2] = {fakeArg0, nullptr};
@@ -139,6 +167,7 @@ namespace Soundux::Objects
 
         void rebuildTabs();
         void rebuildSounds();
+        void syncTabFolderWatcher();
         void syncControlsFromSettings();
         void handleAddTabResult(const std::vector<Tab> &addedTabs);
         void handleDroppedUrls(const QList<QUrl> &urls);
@@ -149,12 +178,26 @@ namespace Soundux::Objects
         void removePlayingRow(std::uint32_t playingId);
         void clearPlayingRows();
         void updateStopAllButton();
+        void updateLiveAndPlaybackControls();
 
       public:
+        bool isShuttingDown() const
+        {
+            return shuttingDown.load();
+        }
+        std::shared_ptr<std::atomic<bool>> lifetimeToken() const
+        {
+            return aliveToken;
+        }
         void invokeOnMainThread(std::function<void()> fn);
         void showStatusMessage(const QString &message, bool isError);
         void applySettingsFromUi(const Settings &next);
         void refreshTabById(std::uint32_t tabId);
+        void rebuildSoundsFromExternal() { rebuildSounds(); }
+        void setSoundHotkey(std::uint32_t id, const std::vector<int> &keys) { setHotkey(id, keys); }
+        void openTrimDialog(const Sound &sound);
+        void openHotkeyOverview();
+        void openRecorderDialog();
         void togglePassthroughApp(const std::string &application);
         std::vector<std::shared_ptr<IconPlaybackApp>> fetchPlaybackApps();
         std::optional<std::vector<int>> promptHotkey(const QString &label, const std::vector<int> &currentKeys,
@@ -162,6 +205,7 @@ namespace Soundux::Objects
 
       protected:
         void onAllSoundsFinished() override;
+        void schedulePlaySound(std::uint32_t soundId) override;
         Settings changeSettings(Settings newSettings) override;
 
       public:

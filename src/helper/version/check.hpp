@@ -1,6 +1,9 @@
 #pragma once
-#include <httplib.h>
+#include <functional>
 #include <optional>
+#include <string>
+
+class QObject;
 
 namespace Soundux
 {
@@ -17,8 +20,8 @@ namespace Soundux
 
 class VersionCheck
 {
-    static httplib::Client client;
-
   public:
-    static std::optional<Soundux::Objects::VersionStatus> getStatus();
+    static std::optional<Soundux::Objects::VersionStatus> parseTagsJson(const std::string &body);
+    static void checkAsync(QObject *context,
+                           std::function<void(std::optional<Soundux::Objects::VersionStatus>)> callback);
 };

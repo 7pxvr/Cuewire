@@ -52,7 +52,7 @@ namespace Soundux
             std::map<std::string, std::uint32_t> movedApplications;
             std::map<std::string, std::uint32_t> movedPassthroughApplications;
 
-            std::mutex operationMutex;
+            std::recursive_mutex operationMutex;
 
             void unloadLeftOvers();
             void fetchDefaultSource();

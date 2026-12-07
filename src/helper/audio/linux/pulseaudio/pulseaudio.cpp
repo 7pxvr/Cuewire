@@ -34,42 +34,60 @@ namespace Soundux::Objects
             return false;
         }
 
+        std::lock_guard lock(operationMutex);
         mainloop = PulseApi::mainloop_new();
+        if (!mainloop)
+        {
+            return false;
+        }
         mainloopApi = PulseApi::mainloop_get_api(mainloop);
         context = PulseApi::context_new(mainloopApi, "soundux");
-        PulseApi::context_connect(context, nullptr, pa_context_flags::PA_CONTEXT_NOFLAGS, nullptr);
+        if (!context)
+        {
+            PulseApi::mainloop_free(mainloop);
+            mainloop = nullptr;
+            mainloopApi = nullptr;
+            return false;
+        }
 
         auto data = std::make_pair(false, false);
         PulseApi::context_set_state_callback(
             context,
-            [](pa_context *context, void *userData) {
-                auto state = PulseApi::context_get_state(context);
-                auto *data = reinterpret_cast<std::pair<bool, bool> *>(userData);
+            [](pa_context *ctx, void *userData) {
+                auto state = PulseApi::context_get_state(ctx);
+                auto *dataPtr = reinterpret_cast<std::pair<bool, bool> *>(userData);
 
-                if (!data)
+                if (!dataPtr)
                 {
                     return;
                 }
 
-                if (state == PA_CONTEXT_FAILED)
+                if (state == PA_CONTEXT_FAILED || state == PA_CONTEXT_TERMINATED)
                 {
                     Fancy::fancy.logTime().failure() << "Failed to connect to pulseaudio" << std::endl;
-                    data->first = true;
-                    data->second = false;
+                    dataPtr->first = true;
+                    dataPtr->second = false;
                 }
                 else if (state == PA_CONTEXT_READY)
                 {
                     Fancy::fancy.logTime().message() << "PulseAudio is ready!" << std::endl;
-                    data->first = true;
-                    data->second = true;
+                    dataPtr->first = true;
+                    dataPtr->second = true;
                 }
             },
             &data);
+
+        if (PulseApi::context_connect(context, nullptr, pa_context_flags::PA_CONTEXT_NOFLAGS, nullptr) < 0)
+        {
+            PulseApi::context_set_state_callback(context, nullptr, nullptr);
+            return false;
+        }
 
         while (!data.first)
         {
             PulseApi::mainloop_iterate(mainloop, true, nullptr);
         }
+        PulseApi::context_set_state_callback(context, nullptr, nullptr);
 
         if (!data.second)
         {
@@ -176,6 +194,7 @@ namespace Soundux::Objects
     }
     void PulseAudio::destroy()
     {
+        std::lock_guard lock(operationMutex);
         if (context && mainloop)
         {
             revertDefault();
@@ -186,8 +205,6 @@ namespace Soundux::Objects
                 await(PulseApi::context_unload_module(context, *nullSink, nullptr, nullptr));
             if (loopBack)
                 await(PulseApi::context_unload_module(context, *loopBack, nullptr, nullptr));
-            if (loopBackSink)
-                await(PulseApi::context_unload_module(context, *loopBackSink, nullptr, nullptr));
 
             if (passthrough)
                 await(PulseApi::context_unload_module(context, *passthrough, nullptr, nullptr));
@@ -196,6 +213,14 @@ namespace Soundux::Objects
             if (passthroughLoopBack)
                 await(PulseApi::context_unload_module(context, *passthroughLoopBack, nullptr, nullptr));
 
+            nullSink = std::nullopt;
+            loopBack = std::nullopt;
+            loopBackSink = std::nullopt;
+            passthrough = std::nullopt;
+            passthroughSink = std::nullopt;
+            passthroughLoopBack = std::nullopt;
+
+            PulseApi::context_set_state_callback(context, nullptr, nullptr);
             PulseApi::context_disconnect(context);
             PulseApi::context_unref(context);
             context = nullptr;
@@ -211,10 +236,15 @@ namespace Soundux::Objects
     void PulseAudio::await(pa_operation *operation)
     {
         std::lock_guard lock(operationMutex);
-        while (PulseApi::operation_get_state(operation) != PA_OPERATION_DONE)
+        if (!operation)
+        {
+            return;
+        }
+        while (PulseApi::operation_get_state(operation) == PA_OPERATION_RUNNING)
         {
             PulseApi::mainloop_iterate(mainloop, true, nullptr);
         }
+        PulseApi::operation_unref(operation);
     }
     void PulseAudio::fetchDefaultSource()
     {
@@ -223,14 +253,16 @@ namespace Soundux::Objects
             []([[maybe_unused]] pa_context *context, const pa_server_info *info, void *userData) {
                 if (info)
                 {
-                    reinterpret_cast<PulseAudio *>(userData)->defaultSource = info->default_source_name;
-                    reinterpret_cast<PulseAudio *>(userData)->serverName = info->server_name;
+                    auto *thiz = reinterpret_cast<PulseAudio *>(userData);
+                    thiz->defaultSource = info->default_source_name ? info->default_source_name : "";
+                    thiz->serverName = info->server_name ? info->server_name : "";
                 }
             },
             this));
     }
     void PulseAudio::fetchLoopBackSinkId()
     {
+        loopBackSink = std::nullopt;
         auto data = std::make_pair(&loopBackSink, loopBack);
 
         await(PulseApi::context_get_sink_input_info_list(
@@ -238,7 +270,7 @@ namespace Soundux::Objects
             []([[maybe_unused]] pa_context *ctx, const pa_sink_input_info *info, [[maybe_unused]] int eol,
                void *userData) {
                 auto pair = *reinterpret_cast<decltype(data) *>(userData);
-                if (info && info->owner_module && info->owner_module == pair.second)
+                if (info && info->owner_module && pair.second && info->owner_module == *pair.second)
                 {
                     *pair.first = info->index;
                 }
@@ -255,7 +287,10 @@ namespace Soundux::Objects
                     if (std::string(info->argument).find("soundux") != std::string::npos)
                     {
                         auto *thiz = reinterpret_cast<PulseAudio *>(userData);
-                        PulseApi::context_unload_module(thiz->context, info->index, nullptr, nullptr);
+                        if (auto *op = PulseApi::context_unload_module(thiz->context, info->index, nullptr, nullptr))
+                        {
+                            PulseApi::operation_unref(op);
+                        }
                         Fancy::fancy.logTime().success() << "Unloaded left over module " << info->index << std::endl;
                     }
                 }
@@ -264,6 +299,7 @@ namespace Soundux::Objects
     }
     std::vector<std::shared_ptr<PlaybackApp>> PulseAudio::getPlaybackApps()
     {
+        std::lock_guard lock(operationMutex);
         std::vector<std::shared_ptr<PlaybackApp>> rtn;
         await(PulseApi::context_get_sink_input_info_list(
             context,
@@ -276,7 +312,18 @@ namespace Soundux::Objects
                     app.id = info->index;
                     app.sink = info->sink;
                     auto *binary = PulseApi::proplist_gets(info->proplist, "application.process.binary");
-                    app.pid = std::stoi(PulseApi::proplist_gets(info->proplist, "application.process.id"));
+                    auto *pidProp = PulseApi::proplist_gets(info->proplist, "application.process.id");
+                    app.pid = 0;
+                    if (pidProp)
+                    {
+                        try
+                        {
+                            app.pid = std::stoi(pidProp);
+                        }
+                        catch (const std::exception &)
+                        {
+                        }
+                    }
                     auto identifiers = appIdentifiers(info->proplist);
                     auto *appNameProp = PulseApi::proplist_gets(info->proplist, "application.name");
                     auto *mediaNameProp = PulseApi::proplist_gets(info->proplist, "media.name");
@@ -294,6 +341,7 @@ namespace Soundux::Objects
     }
     std::vector<std::shared_ptr<RecordingApp>> PulseAudio::getRecordingApps()
     {
+        std::lock_guard lock(operationMutex);
         std::vector<std::shared_ptr<RecordingApp>> rtn;
         await(PulseApi::context_get_source_output_info_list(
             context,
@@ -311,7 +359,18 @@ namespace Soundux::Objects
                     app.id = info->index;
                     app.source = info->source;
                     auto *binary = PulseApi::proplist_gets(info->proplist, "application.process.binary");
-                    app.pid = std::stoi(PulseApi::proplist_gets(info->proplist, "application.process.id"));
+                    auto *pidProp = PulseApi::proplist_gets(info->proplist, "application.process.id");
+                    app.pid = 0;
+                    if (pidProp)
+                    {
+                        try
+                        {
+                            app.pid = std::stoi(pidProp);
+                        }
+                        catch (const std::exception &)
+                        {
+                        }
+                    }
                     auto identifiers = appIdentifiers(info->proplist);
                     auto *appNameProp = PulseApi::proplist_gets(info->proplist, "application.name");
                     auto *mediaNameProp = PulseApi::proplist_gets(info->proplist, "media.name");
@@ -329,14 +388,18 @@ namespace Soundux::Objects
     }
     bool PulseAudio::useAsDefault()
     {
+        std::lock_guard lock(operationMutex);
         if (!defaultSource.empty())
         {
-            await(PulseApi::context_unload_module(context, *loopBack, nullptr, nullptr));
+            if (loopBack)
+            {
+                await(PulseApi::context_unload_module(context, *loopBack, nullptr, nullptr));
+            }
 
             await(PulseApi::context_load_module(
                 context, "module-loopback", ("rate=44100 source=" + defaultSource + " sink=soundux_sink").c_str(),
                 []([[maybe_unused]] pa_context *m, std::uint32_t id, void *userData) {
-                    if (static_cast<int>(id) < 0)
+                    if (id == PA_INVALID_INDEX)
                     {
                         Fancy::fancy.logTime().failure() << "Failed to load loopback" << std::endl;
                         *reinterpret_cast<std::optional<std::uint32_t> *>(userData) = std::nullopt;
@@ -352,6 +415,7 @@ namespace Soundux::Objects
             {
                 return false;
             }
+            fetchLoopBackSinkId();
 
             bool success = false;
             await(PulseApi::context_set_default_source(
@@ -375,6 +439,7 @@ namespace Soundux::Objects
     }
     bool PulseAudio::revertDefault()
     {
+        std::lock_guard lock(operationMutex);
         if (!defaultSource.empty() && loopBack)
         {
             await(PulseApi::context_unload_module(context, *loopBack, nullptr, nullptr));
@@ -387,8 +452,16 @@ namespace Soundux::Objects
                     .c_str(),
                 []([[maybe_unused]] pa_context *m, std::uint32_t id, void *userData) {
                     auto *pair = reinterpret_cast<decltype(result) *>(userData);
-                    *(pair->first) = id;
-                    pair->second = id > 0;
+                    if (id == PA_INVALID_INDEX)
+                    {
+                        *(pair->first) = std::nullopt;
+                        pair->second = false;
+                    }
+                    else
+                    {
+                        *(pair->first) = id;
+                        pair->second = true;
+                    }
                 },
                 &result));
 
@@ -397,6 +470,7 @@ namespace Soundux::Objects
                 Fancy::fancy.logTime().failure() << "Failed to load loopback" << std::endl;
                 return false;
             }
+            fetchLoopBackSinkId();
 
             bool success = false;
             await(PulseApi::context_set_default_source(
@@ -417,6 +491,20 @@ namespace Soundux::Objects
     }
     bool PulseAudio::passthroughFrom(std::shared_ptr<PlaybackApp> app)
     {
+        std::lock_guard lock(operationMutex);
+        if (!app)
+        {
+            Fancy::fancy.logTime().warning() << "Tried to passthrough to non existant app" << std::endl;
+            return false;
+        }
+
+        auto targetPulseApp = std::dynamic_pointer_cast<PulsePlaybackApp>(app);
+        if (!targetPulseApp)
+        {
+            Fancy::fancy.logTime().warning() << "Supplied app was not a PulsePlaybackApp" << std::endl;
+            return false;
+        }
+
         if (movedPassthroughApplications.count(app->application))
         {
             Fancy::fancy.logTime().message()
@@ -424,15 +512,13 @@ namespace Soundux::Objects
             return true;
         }
 
-        if (!app)
-        {
-            Fancy::fancy.logTime().warning() << "Tried to passthrough to non existant app" << std::endl;
-            return false;
-        }
-
         for (const auto &playbackApp : getPlaybackApps())
         {
             auto pulsePlayback = std::dynamic_pointer_cast<PulsePlaybackApp>(playbackApp);
+            if (!pulsePlayback)
+            {
+                continue;
+            }
 
             if (playbackApp->application == app->application)
             {
@@ -457,17 +543,22 @@ namespace Soundux::Objects
             }
         }
 
-        movedPassthroughApplications.emplace(app->application, std::dynamic_pointer_cast<PulsePlaybackApp>(app)->sink);
+        movedPassthroughApplications.emplace(app->application, targetPulseApp->sink);
         return true;
     }
     bool PulseAudio::stopAllPassthrough()
     {
+        std::lock_guard lock(operationMutex);
         bool success = true;
         for (const auto &[movedAppBinary, originalSource] : movedPassthroughApplications)
         {
             for (const auto &app : getPlaybackApps())
             {
                 auto pulseApp = std::dynamic_pointer_cast<PulsePlaybackApp>(app);
+                if (!pulseApp)
+                {
+                    continue;
+                }
 
                 if (app->application == movedAppBinary)
                 {
@@ -494,13 +585,18 @@ namespace Soundux::Objects
     }
     bool PulseAudio::stopPassthrough(const std::string &app)
     {
+        std::lock_guard lock(operationMutex);
         if (movedPassthroughApplications.find(app) != movedPassthroughApplications.end())
         {
             bool success = true;
-            auto &originalSource = movedPassthroughApplications.at(app);
+            auto originalSource = movedPassthroughApplications.at(app);
             for (const auto &playbackApp : getPlaybackApps())
             {
                 auto pulseApp = std::dynamic_pointer_cast<PulsePlaybackApp>(playbackApp);
+                if (!pulseApp)
+                {
+                    continue;
+                }
 
                 if (playbackApp->application == app)
                 {
@@ -521,6 +617,7 @@ namespace Soundux::Objects
             {
                 Fancy::fancy.logTime().warning() << "Failed to move back passthrough for " << app << std::endl;
             }
+            return success;
         }
 
         Fancy::fancy.logTime().warning() << "Could not find moved application " << app << std::endl;
@@ -528,9 +625,17 @@ namespace Soundux::Objects
     }
     bool PulseAudio::inputSoundTo(std::shared_ptr<RecordingApp> app)
     {
+        std::lock_guard lock(operationMutex);
         if (!app)
         {
             Fancy::fancy.logTime().warning() << "Tried to input sound to non existant app" << std::endl;
+            return false;
+        }
+
+        auto targetPulseRec = std::dynamic_pointer_cast<PulseRecordingApp>(app);
+        if (!targetPulseRec)
+        {
+            Fancy::fancy.logTime().warning() << "Supplied app was not a PulseRecordingApp" << std::endl;
             return false;
         }
 
@@ -542,6 +647,10 @@ namespace Soundux::Objects
         for (const auto &recordingApp : getRecordingApps())
         {
             auto pulseApp = std::dynamic_pointer_cast<PulseRecordingApp>(recordingApp);
+            if (!pulseApp)
+            {
+                continue;
+            }
 
             if (pulseApp->application == app->application)
             {
@@ -564,11 +673,12 @@ namespace Soundux::Objects
             }
         }
 
-        movedApplications.emplace(app->application, std::dynamic_pointer_cast<PulseRecordingApp>(app)->source);
+        movedApplications.emplace(app->application, targetPulseRec->source);
         return true;
     }
     bool PulseAudio::stopSoundInput()
     {
+        std::lock_guard lock(operationMutex);
         bool success = true;
 
         for (const auto &[movedAppBinary, originalSink] : movedApplications)
@@ -576,6 +686,10 @@ namespace Soundux::Objects
             for (const auto &recordingApp : getRecordingApps())
             {
                 auto pulseApp = std::dynamic_pointer_cast<PulseRecordingApp>(recordingApp);
+                if (!pulseApp)
+                {
+                    continue;
+                }
                 if (pulseApp->application == movedAppBinary)
                 {
                     await(PulseApi::context_move_source_output_by_index(
@@ -631,15 +745,20 @@ namespace Soundux::Objects
         for (const auto &playbackApp : getPlaybackApps())
         {
             auto pulsePlaybackApp = std::dynamic_pointer_cast<PulsePlaybackApp>(playbackApp);
+            if (!pulsePlaybackApp)
+            {
+                continue;
+            }
             auto originalPlaybackApp =
                 std::find_if(originalPlayback.begin(), originalPlayback.end(), [&pulsePlaybackApp](const auto &o) {
-                    return pulsePlaybackApp->id == std::dynamic_pointer_cast<PulsePlaybackApp>(o)->id;
+                    auto orig = std::dynamic_pointer_cast<PulsePlaybackApp>(o);
+                    return orig && pulsePlaybackApp->id == orig->id;
                 });
 
             if (originalPlaybackApp != originalPlayback.end())
             {
                 auto *pulseOriginal = dynamic_cast<PulsePlaybackApp *>(originalPlaybackApp->get());
-                if (pulseOriginal->sink != pulsePlaybackApp->sink)
+                if (pulseOriginal && pulseOriginal->sink != pulsePlaybackApp->sink)
                 {
                     await(PulseApi::context_move_sink_input_by_index(context, pulsePlaybackApp->id, pulseOriginal->sink,
                                                                      nullptr, nullptr));
@@ -654,15 +773,20 @@ namespace Soundux::Objects
         for (const auto &recordingApp : getRecordingApps())
         {
             auto pulseRecordingApp = std::dynamic_pointer_cast<PulseRecordingApp>(recordingApp);
+            if (!pulseRecordingApp)
+            {
+                continue;
+            }
             auto originalRecordingApp =
                 std::find_if(originalRecording.begin(), originalRecording.end(), [&pulseRecordingApp](const auto &o) {
-                    return pulseRecordingApp->id == std::dynamic_pointer_cast<PulseRecordingApp>(o)->id;
+                    auto orig = std::dynamic_pointer_cast<PulseRecordingApp>(o);
+                    return orig && pulseRecordingApp->id == orig->id;
                 });
 
             if (originalRecordingApp != originalRecording.end())
             {
                 auto *pulseOriginal = dynamic_cast<PulseRecordingApp *>(originalRecordingApp->get());
-                if (pulseOriginal->source != pulseRecordingApp->source)
+                if (pulseOriginal && pulseOriginal->source != pulseRecordingApp->source)
                 {
                     await(PulseApi::context_move_source_output_by_index(context, pulseRecordingApp->id,
                                                                         pulseOriginal->source, nullptr, nullptr));
@@ -674,6 +798,11 @@ namespace Soundux::Objects
     }
     bool PulseAudio::muteInput(bool state)
     {
+        std::lock_guard lock(operationMutex);
+        if (!loopBackSink || !context)
+        {
+            return false;
+        }
         bool success = false;
 
         await(PulseApi::context_set_sink_input_mute(
@@ -693,6 +822,7 @@ namespace Soundux::Objects
 
     bool PulseAudio::switchOnConnectPresent()
     {
+        std::lock_guard lock(operationMutex);
         bool isPresent = false;
         await(PulseApi::context_get_module_info_list(
             context,
@@ -721,6 +851,7 @@ namespace Soundux::Objects
 
     void PulseAudio::unloadSwitchOnConnect()
     {
+        std::lock_guard lock(operationMutex);
         await(PulseApi::context_get_module_info_list(
             context,
             []([[maybe_unused]] pa_context *ctx, const pa_module_info *info, [[maybe_unused]] int eol,
@@ -730,7 +861,10 @@ namespace Soundux::Objects
                     if (std::string(info->name).find("switch-on-connect") != std::string::npos)
                     {
                         Fancy::fancy.logTime().message() << "Unloading: " << info->index << std::endl;
-                        PulseApi::context_unload_module(ctx, info->index, nullptr, nullptr);
+                        if (auto *op = PulseApi::context_unload_module(ctx, info->index, nullptr, nullptr))
+                        {
+                            PulseApi::operation_unref(op);
+                        }
 
                         if (Globals::gGui)
                         {
@@ -756,6 +890,7 @@ namespace Soundux::Objects
 
     std::set<std::string> PulseAudio::currentlyInputApps()
     {
+        std::lock_guard lock(operationMutex);
         std::set<std::string> rtn;
         for (const auto &[app, original] : movedApplications)
         {
@@ -766,6 +901,7 @@ namespace Soundux::Objects
     }
     std::set<std::string> PulseAudio::currentlyPassedThrough()
     {
+        std::lock_guard lock(operationMutex);
         std::set<std::string> rtn;
         for (const auto &[app, original] : movedPassthroughApplications)
         {

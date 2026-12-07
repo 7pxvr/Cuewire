@@ -7,7 +7,7 @@
 
 std::string SystemInfo::getSystemInfo()
 {
-    auto [result, success] = Soundux::Helpers::getResultCompact("cmd /c ver");
+    auto [result, success] = Soundux::Helpers::getResultCompact("cmd", {"/c", "ver"});
     if (success)
     {
         if (result.empty())

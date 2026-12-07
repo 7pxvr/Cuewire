@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
-project(soundux VERSION 0.3.0 DESCRIPTION "A crossplatform soundboard")
+project(soundux VERSION 0.3.1 DESCRIPTION "A crossplatform soundboard")
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
-set(FULL_VERSION_STRING "0.3.0" CACHE STRING "Full Soundux version string")
+set(FULL_VERSION_STRING "0.3.1" CACHE STRING "Full Soundux version string")
 find_package(Git QUIET)
 if (Git_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
     execute_process(
@@ -80,7 +80,7 @@ target_link_libraries(soundux PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
 if (UNIX)
     list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR})
     find_package(PipeWire REQUIRED)
-    find_package(Qt6 COMPONENTS Core Gui Widgets DBus REQUIRED)
+    find_package(Qt6 COMPONENTS Core Gui Widgets Network DBus REQUIRED)
 
     find_package(PulseAudio)
     find_package(X11 REQUIRED)
@@ -93,6 +93,7 @@ if (UNIX)
         Qt6::Core
         Qt6::Gui
         Qt6::Widgets
+        Qt6::Network
         Qt6::DBus
     )
     set_target_properties(soundux PROPERTIES AUTOMOC ON AUTORCC ON)
@@ -102,24 +103,12 @@ if (WIN32)
     target_compile_definitions(soundux PRIVATE _CRT_SECURE_NO_WARNINGS=1 _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS=1 _UNICODE=1)
 endif()
 
-add_subdirectory(lib/tiny-process-library EXCLUDE_FROM_ALL)
 add_subdirectory(lib/backward-cpp EXCLUDE_FROM_ALL)
-add_subdirectory(lib/guardpp)
 add_subdirectory(lib/lockpp)
 
 add_backward(soundux)
 
-if (WIN32)
-    set(OPENSSL_USE_STATIC_LIBS TRUE)
-    set(OPENSSL_MSVC_STATIC_RT  TRUE)
-    set(BROTLI_USE_STATIC_LIBS TRUE)
-endif()
-
-set(HTTPLIB_REQUIRE_OPENSSL ON)
-add_subdirectory(lib/cpp-httplib EXCLUDE_FROM_ALL)
-target_include_directories(soundux SYSTEM PRIVATE "lib/cpp-httplib")
-
-target_link_libraries(soundux PRIVATE tiny-process-library guardpp httplib lockpp)
+target_link_libraries(soundux PRIVATE lockpp)
 
 target_compile_features(soundux PRIVATE cxx_std_17)
 set_target_properties(soundux PROPERTIES

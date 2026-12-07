@@ -36,6 +36,7 @@ namespace Soundux::Objects
             {
                 return pipeWireInstance;
             }
+            pipeWireInstance->destroy();
             return nullptr;
         };
 

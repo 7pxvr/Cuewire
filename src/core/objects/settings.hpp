@@ -22,6 +22,7 @@ namespace Soundux
 
             std::vector<int> pushToTalkKeys;
             std::vector<int> stopHotkey;
+            std::vector<int> randomHotkey;
 
             std::vector<std::string> outputs;
             std::vector<std::string> disabledApplications;
@@ -31,6 +32,13 @@ namespace Soundux
             int remoteVolume = 100;
             int localVolume = 50;
             bool syncVolumes = false;
+            bool localMuted = false;
+            bool remoteMuted = false;
+
+            Enums::PlaybackMode playbackMode = Enums::PlaybackMode::Both;
+            Enums::SequenceMode sequenceMode = Enums::SequenceMode::Single;
+            bool normalizeVolume = false;
+            float normalizeTargetDb = -16.0f;
 
             bool allowMultipleOutputs = true;
             bool autoRefreshAudioDevices = true;

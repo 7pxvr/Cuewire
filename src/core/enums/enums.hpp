@@ -59,5 +59,19 @@ namespace Soundux
             PipeWire,
             PulseAudio,
         };
+
+        enum class PlaybackMode : std::uint8_t
+        {
+            Both,
+            LocalOnly,
+            RemoteOnly,
+        };
+
+        enum class SequenceMode : std::uint8_t
+        {
+            Single,
+            PlayNext,
+            LoopTab,
+        };
     } // namespace Enums
 } // namespace Soundux

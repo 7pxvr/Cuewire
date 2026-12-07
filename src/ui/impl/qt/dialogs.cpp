@@ -7,6 +7,7 @@
 #include <QComboBox>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
@@ -23,8 +24,10 @@
 #include <QTabWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <core/global/globals.hpp>
 #include <filesystem>
+#include <helper/audio/audio.hpp>
 #include <helper/misc/misc.hpp>
 #include <helper/systeminfo/systeminfo.hpp>
 #include <helper/ytdl/youtube-dl.hpp>
@@ -109,7 +112,7 @@ namespace Soundux::Objects
             return;
         }
         const int key = event->key();
-        if (key != 0 && key != Qt::Key_unknown)
+        if (key != 0 && key != Qt::Key_unknown && Helpers::isWaylandSession())
         {
             Globals::gHotKeys.onKeyDown(key);
         }
@@ -122,7 +125,7 @@ namespace Soundux::Objects
             return;
         }
         const int key = event->key();
-        if (key != 0 && key != Qt::Key_unknown)
+        if (key != 0 && key != Qt::Key_unknown && Helpers::isWaylandSession())
         {
             Globals::gHotKeys.onKeyUp(key);
         }
@@ -274,6 +277,14 @@ namespace Soundux::Objects
             if (Globals::gAudioBackend)
             {
                 Globals::gAudioBackend->stopAllPassthrough();
+                const auto playing = Globals::gAudio.getPlayingSounds();
+                const bool anyRemotePlaying = std::any_of(
+                    playing.begin(), playing.end(),
+                    [](const PlayingSound &ps) { return !ps.isPreview && !ps.playbackDevice.isDefault; });
+                if (!anyRemotePlaying)
+                {
+                    Globals::gAudioBackend->stopSoundInput();
+                }
             }
             refreshList();
         });
@@ -395,34 +406,45 @@ namespace Soundux::Objects
 
         connect(fetchButton, &QPushButton::clicked, this, [this] {
             const auto url = urlEdit->text().trimmed().toStdString();
-            if (url.empty() || busy)
+            if (url.empty() || busy || !this->owner)
             {
                 return;
             }
-            setBusy(true);
+            setBusy(true, false);
             infoLabel->setVisible(false);
             statusLabel->setText(tr("Fetching metadata..."));
             statusLabel->setVisible(true);
             progressBar->setRange(0, 0);
             progressBar->setVisible(true);
 
-            std::thread([this, url] {
+            QPointer<DownloaderDialog> guard(this);
+            auto alive = this->owner->lifetimeToken();
+            auto *ownerPtr = this->owner;
+            std::thread([guard, alive, ownerPtr, url] {
                 auto info = Globals::gYtdl.getInfo(url);
-                this->owner->invokeOnMainThread([this, info] {
-                    setBusy(false);
-                    progressBar->setVisible(false);
-                    statusLabel->setVisible(false);
+                if (!alive || !alive->load() || !ownerPtr)
+                {
+                    return;
+                }
+                ownerPtr->invokeOnMainThread([guard, alive, info] {
+                    if (!alive || !alive->load() || !guard)
+                    {
+                        return;
+                    }
+                    guard->setBusy(false);
+                    guard->progressBar->setVisible(false);
+                    guard->statusLabel->setVisible(false);
                     if (info && info->contains("title") && (*info)["title"].is_string())
                     {
-                        pendingTitle = QString::fromStdString((*info)["title"].get<std::string>());
-                        QString summary = pendingTitle;
+                        guard->pendingTitle = QString::fromStdString((*info)["title"].get<std::string>());
+                        QString summary = guard->pendingTitle;
                         if (info->contains("uploader") && (*info)["uploader"].is_string())
                         {
                             summary += QStringLiteral("\n") +
                                        QString::fromStdString((*info)["uploader"].get<std::string>());
                         }
-                        infoLabel->setText(summary);
-                        infoLabel->setVisible(true);
+                        guard->infoLabel->setText(summary);
+                        guard->infoLabel->setVisible(true);
                     }
                 });
             }).detach();
@@ -430,7 +452,7 @@ namespace Soundux::Objects
 
         connect(downloadButton, &QPushButton::clicked, this, [this] {
             const auto url = urlEdit->text().trimmed().toStdString();
-            if (url.empty() || busy)
+            if (url.empty() || busy || !this->owner)
             {
                 return;
             }
@@ -440,7 +462,7 @@ namespace Soundux::Objects
                 return;
             }
 
-            setBusy(true);
+            setBusy(true, true);
             progressBar->setRange(0, 0);
             progressBar->setVisible(true);
             statusLabel->setText(tr("Starting download..."));
@@ -448,24 +470,43 @@ namespace Soundux::Objects
             const auto targetTab = Globals::gSettings.selectedTab;
             const auto title = pendingTitle;
 
-            std::thread([this, url, targetTab, title] {
+            QPointer<DownloaderDialog> guard(this);
+            auto alive = this->owner->lifetimeToken();
+            auto *ownerPtr = this->owner;
+            std::thread([guard, alive, ownerPtr, url, targetTab, title] {
                 const bool ok = Globals::gYtdl.download(url);
-                this->owner->invokeOnMainThread([this, ok, targetTab, title] {
-                    setBusy(false);
-                    progressBar->setVisible(false);
-                    statusLabel->setVisible(false);
+                if (!alive || !alive->load() || !ownerPtr)
+                {
+                    return;
+                }
+                ownerPtr->invokeOnMainThread([guard, alive, ownerPtr, ok, targetTab, title] {
+                    if (!alive || !alive->load())
+                    {
+                        return;
+                    }
+                    if (guard)
+                    {
+                        guard->setBusy(false);
+                        guard->progressBar->setVisible(false);
+                        guard->statusLabel->setVisible(false);
+                        if (ok)
+                        {
+                            guard->urlEdit->clear();
+                            guard->infoLabel->setVisible(false);
+                            guard->pendingTitle.clear();
+                        }
+                    }
                     if (ok)
                     {
-                        urlEdit->clear();
-                        infoLabel->setVisible(false);
-                        pendingTitle.clear();
-                        this->owner->refreshTabById(targetTab);
-                        this->owner->showStatusMessage(
-                            title.isEmpty() ? tr("Download completed") : tr("Downloaded: %1").arg(title), false);
+                        ownerPtr->refreshTabById(targetTab);
+                        ownerPtr->showStatusMessage(
+                            title.isEmpty() ? QObject::tr("Download completed")
+                                            : QObject::tr("Downloaded: %1").arg(title),
+                            false);
                     }
                     else
                     {
-                        this->owner->showStatusMessage(tr("Download failed or cancelled"), true);
+                        ownerPtr->showStatusMessage(QObject::tr("Download failed or cancelled"), true);
                     }
                 });
             }).detach();
@@ -473,21 +514,21 @@ namespace Soundux::Objects
 
         connect(cancelButton, &QPushButton::clicked, this, [this] {
             Globals::gYtdl.killDownload();
-            setBusy(false);
-            progressBar->setVisible(false);
-            statusLabel->setVisible(false);
+            cancelButton->setEnabled(false);
+            statusLabel->setText(tr("Cancelling..."));
         });
         connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
     }
 
-    void DownloaderDialog::setBusy(bool state)
+    void DownloaderDialog::setBusy(bool state, bool cancellable)
     {
         busy = state;
         const bool avail = Globals::gYtdl.available();
         urlEdit->setEnabled(avail && !busy);
         fetchButton->setEnabled(avail && !busy);
         downloadButton->setEnabled(avail && !busy);
-        cancelButton->setVisible(busy);
+        cancelButton->setEnabled(true);
+        cancelButton->setVisible(busy && cancellable);
     }
 
     void DownloaderDialog::setDownloadProgress(float progress, const std::string &eta)
@@ -555,6 +596,21 @@ namespace Soundux::Objects
         useDefaultCheck = new QCheckBox(tr("Use Soundux as default microphone device"), audioPage);
         mutePlaybackCheck = new QCheckBox(tr("Mute microphone during playback"), audioPage);
         allowOverlapCheck = new QCheckBox(tr("Allow overlapping sounds"), audioPage);
+        normalizeCheck = new QCheckBox(tr("Normalize sound volumes (equalize loudness)"), audioPage);
+
+        targetDbSpin = new QDoubleSpinBox(audioPage);
+        targetDbSpin->setRange(-40.0, -6.0);
+        targetDbSpin->setSingleStep(1.0);
+        targetDbSpin->setDecimals(1);
+        targetDbSpin->setSuffix(QStringLiteral(" dB"));
+
+        calibrateMicBtn = new QPushButton(tr("Calibrate Target from Mic (3s)..."), audioPage);
+        analyzeAllBtn = new QPushButton(tr("Analyze All Sounds Now"), audioPage);
+        auto *normToolsRow = new QHBoxLayout();
+        normToolsRow->setContentsMargins(0, 0, 0, 0);
+        normToolsRow->addWidget(calibrateMicBtn);
+        normToolsRow->addWidget(analyzeAllBtn);
+        normToolsRow->addStretch(1);
 
         audioForm->addRow(allowMultipleCheck);
         audioForm->addRow(autoRefreshCheck);
@@ -562,6 +618,9 @@ namespace Soundux::Objects
         audioForm->addRow(useDefaultCheck);
         audioForm->addRow(mutePlaybackCheck);
         audioForm->addRow(allowOverlapCheck);
+        audioForm->addRow(normalizeCheck);
+        audioForm->addRow(tr("Target Loudness:"), targetDbSpin);
+        audioForm->addRow(QString(), normToolsRow);
 
         tabs->addTab(audioPage, tr("Audio"));
 
@@ -572,6 +631,9 @@ namespace Soundux::Objects
         stopHotkeyBtn = new QPushButton(hotkeyPage);
         hotkeyForm->addRow(tr("Stop All Hotkey:"), stopHotkeyBtn);
 
+        randomHotkeyBtn = new QPushButton(hotkeyPage);
+        hotkeyForm->addRow(tr("Play Random Sound Hotkey:"), randomHotkeyBtn);
+
         tabHotkeysCheck = new QCheckBox(tr("Trigger hotkeys for current tab only"), hotkeyPage);
         hotkeyForm->addRow(tabHotkeysCheck);
 
@@ -579,6 +641,9 @@ namespace Soundux::Objects
         const bool isWayland = Helpers::isWaylandSession();
         pttKeysBtn->setEnabled(!isWayland);
         hotkeyForm->addRow(tr("Push-to-Talk Keys:"), pttKeysBtn);
+
+        auto *overviewBtn = new QPushButton(tr("Open Hotkey Overview..."), hotkeyPage);
+        hotkeyForm->addRow(QString(), overviewBtn);
 
         if (isWayland)
         {
@@ -662,6 +727,108 @@ namespace Soundux::Objects
         connect(allowOverlapCheck, &QCheckBox::toggled, this, [this](bool v) {
             applySetting([v](Settings &s) { s.allowOverlapping = v; });
         });
+        connect(normalizeCheck, &QCheckBox::toggled, this, [this](bool v) {
+            applySetting([v](Settings &s) { s.normalizeVolume = v; });
+        });
+        connect(targetDbSpin, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double v) {
+            applySetting([v](Settings &s) { s.normalizeTargetDb = static_cast<float>(v); });
+        });
+        connect(calibrateMicBtn, &QPushButton::clicked, this, [this] {
+            calibrateMicBtn->setEnabled(false);
+            calibrateMicBtn->setText(tr("Listening (3s)... Speak normally"));
+            QPointer<SettingsDialog> guard(this);
+            auto alive = this->owner ? this->owner->lifetimeToken() : nullptr;
+            std::thread([guard, alive, ownerPtr = this->owner] {
+                auto measured = Audio::measureMicLoudnessDb(3000);
+                if (alive && alive->load() && ownerPtr)
+                {
+                    ownerPtr->invokeOnMainThread([guard, alive, measured, ownerPtr] {
+                        if (!alive->load())
+                        {
+                            return;
+                        }
+                        if (guard)
+                        {
+                            guard->calibrateMicBtn->setEnabled(true);
+                            guard->calibrateMicBtn->setText(tr("Calibrate Target from Mic (3s)..."));
+                        }
+                        if (measured)
+                        {
+                            auto next = Globals::gSettings;
+                            next.normalizeVolume = true;
+                            next.normalizeTargetDb = *measured;
+                            ownerPtr->applySettingsFromUi(next);
+                            if (guard)
+                            {
+                                guard->syncFromGlobal();
+                            }
+                            ownerPtr->showStatusMessage(
+                                QObject::tr("Calibrated target loudness to %1 dB").arg(*measured, 0, 'f', 1), false);
+                        }
+                        else
+                        {
+                            ownerPtr->showStatusMessage(
+                                QObject::tr("No microphone speech detected during calibration"), true);
+                        }
+                    });
+                }
+            }).detach();
+        });
+        connect(analyzeAllBtn, &QPushButton::clicked, this, [this] {
+            std::vector<std::pair<std::uint32_t, std::string>> targets;
+            for (const auto &tab : Globals::gData.getTabs())
+            {
+                for (const auto &s : tab.sounds)
+                {
+                    if (!s.loudnessDb)
+                    {
+                        targets.emplace_back(s.id, s.path);
+                    }
+                }
+            }
+            if (targets.empty())
+            {
+                this->owner->showStatusMessage(tr("All sounds already have analyzed loudness"), false);
+                return;
+            }
+            analyzeAllBtn->setEnabled(false);
+            analyzeAllBtn->setText(tr("Analyzing..."));
+            QPointer<SettingsDialog> guard(this);
+            auto alive = this->owner ? this->owner->lifetimeToken() : nullptr;
+            std::thread([guard, alive, targets = std::move(targets), ownerPtr = this->owner] {
+                std::vector<std::pair<std::uint32_t, float>> results;
+                for (const auto &[id, path] : targets)
+                {
+                    if (auto db = Audio::analyzeLoudnessDb(path))
+                    {
+                        results.emplace_back(id, *db);
+                    }
+                }
+                if (alive && alive->load() && ownerPtr)
+                {
+                    ownerPtr->invokeOnMainThread([guard, alive, results = std::move(results), ownerPtr] {
+                        if (!alive->load())
+                        {
+                            return;
+                        }
+                        for (const auto &[id, db] : results)
+                        {
+                            if (auto sound = Globals::gData.getSound(id))
+                            {
+                                sound->get().loudnessDb = db;
+                            }
+                        }
+                        if (guard)
+                        {
+                            guard->analyzeAllBtn->setEnabled(true);
+                            guard->analyzeAllBtn->setText(tr("Analyze All Sounds Now"));
+                        }
+                        ownerPtr->showStatusMessage(
+                            QObject::tr("Analyzed loudness for %1 sound(s)").arg(results.size()), false);
+                    });
+                }
+            }).detach();
+        });
         connect(tabHotkeysCheck, &QCheckBox::toggled, this, [this](bool v) {
             applySetting([v](Settings &s) { s.tabHotkeysOnly = v; });
         });
@@ -678,12 +845,20 @@ namespace Soundux::Objects
                 applySetting([&keys](Settings &s) { s.stopHotkey = *keys; });
             }
         });
+        connect(randomHotkeyBtn, &QPushButton::clicked, this, [this] {
+            if (auto keys =
+                    this->owner->promptHotkey(tr("Play Random Sound"), Globals::gSettings.randomHotkey, this))
+            {
+                applySetting([&keys](Settings &s) { s.randomHotkey = *keys; });
+            }
+        });
         connect(pttKeysBtn, &QPushButton::clicked, this, [this] {
             if (auto keys = this->owner->promptHotkey(tr("Push-to-Talk"), Globals::gSettings.pushToTalkKeys, this))
             {
                 applySetting([&keys](Settings &s) { s.pushToTalkKeys = *keys; });
             }
         });
+        connect(overviewBtn, &QPushButton::clicked, this, [this] { this->owner->openHotkeyOverview(); });
     }
 
     void SettingsDialog::syncFromGlobal()
@@ -704,12 +879,20 @@ namespace Soundux::Objects
         blockAndSet(useDefaultCheck, [&] { useDefaultCheck->setChecked(s.useAsDefaultDevice); });
         blockAndSet(mutePlaybackCheck, [&] { mutePlaybackCheck->setChecked(s.muteDuringPlayback); });
         blockAndSet(allowOverlapCheck, [&] { allowOverlapCheck->setChecked(s.allowOverlapping); });
+        blockAndSet(normalizeCheck, [&] { normalizeCheck->setChecked(s.normalizeVolume); });
+        blockAndSet(targetDbSpin, [&] {
+            targetDbSpin->setValue(static_cast<double>(s.normalizeTargetDb));
+            targetDbSpin->setEnabled(s.normalizeVolume);
+        });
         blockAndSet(tabHotkeysCheck, [&] { tabHotkeysCheck->setChecked(s.tabHotkeysOnly); });
         blockAndSet(minimizeTrayCheck, [&] { minimizeTrayCheck->setChecked(s.minimizeToTray); });
         blockAndSet(deleteTrashCheck, [&] { deleteTrashCheck->setChecked(s.deleteToTrash); });
 
         const auto stopSeq = Globals::gHotKeys.getKeySequence(s.stopHotkey);
         stopHotkeyBtn->setText(stopSeq.empty() ? tr("Not set") : QString::fromStdString(stopSeq));
+
+        const auto randomSeq = Globals::gHotKeys.getKeySequence(s.randomHotkey);
+        randomHotkeyBtn->setText(randomSeq.empty() ? tr("Not set") : QString::fromStdString(randomSeq));
 
         const auto pttSeq = Globals::gHotKeys.getKeySequence(s.pushToTalkKeys);
         pttKeysBtn->setText(pttSeq.empty() ? tr("Not set") : QString::fromStdString(pttSeq));

@@ -1,12 +1,15 @@
 #include "check.hpp"
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QUrl>
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
-#include <fancy.hpp>
 #include <json.hpp>
-#include <optional>
+#include <limits>
 #include <semver.hpp>
 #include <tuple>
-
-httplib::Client VersionCheck::client("https://api.github.com");
 
 namespace
 {
@@ -33,7 +36,8 @@ namespace
         if (const auto pos = raw.rfind(modMarker); pos != std::string::npos)
         {
             const auto modPart = raw.substr(pos + std::char_traits<char>::length(modMarker));
-            if (modPart.empty())
+            if (modPart.empty() ||
+                !std::all_of(modPart.begin(), modPart.end(), [](unsigned char c) { return std::isdigit(c) != 0; }))
             {
                 return std::nullopt;
             }
@@ -42,7 +46,7 @@ namespace
             {
                 std::size_t consumed = 0;
                 const auto parsedMod = std::stoul(modPart, &consumed);
-                if (consumed != modPart.size())
+                if (consumed != modPart.size() || parsedMod > std::numeric_limits<std::uint32_t>::max())
                 {
                     return std::nullopt;
                 }
@@ -66,7 +70,7 @@ namespace
     }
 } // namespace
 
-std::optional<Soundux::Objects::VersionStatus> VersionCheck::getStatus()
+std::optional<Soundux::Objects::VersionStatus> VersionCheck::parseTagsJson(const std::string &body)
 {
     const auto local = parseVersion(SOUNDUX_VERSION);
     if (!local)
@@ -74,41 +78,66 @@ std::optional<Soundux::Objects::VersionStatus> VersionCheck::getStatus()
         return std::nullopt;
     }
 
-    auto githubTags = client.Get("/repos/7pxvr/Soundux-mod/tags");
-
-    if (githubTags && githubTags->status == 200)
+    auto parsed = nlohmann::json::parse(body, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_array() || parsed.empty())
     {
-        auto parsed = nlohmann::json::parse(githubTags->body, nullptr, false);
+        return std::nullopt;
+    }
 
-        if (!parsed.is_discarded() && parsed.is_array() && !parsed.empty())
+    std::optional<ParsedVersion> bestVersion;
+    std::string bestTag;
+
+    for (const auto &entry : parsed)
+    {
+        if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string())
         {
-            std::optional<ParsedVersion> bestVersion;
-            std::string bestTag;
+            continue;
+        }
 
-            for (const auto &entry : parsed)
+        const auto tagStr = entry["name"].get<std::string>();
+        if (auto candidate = parseVersion(tagStr))
+        {
+            if (!bestVersion || *candidate > *bestVersion)
             {
-                if (!entry.is_object() || !entry.contains("name") || !entry["name"].is_string())
-                {
-                    continue;
-                }
-
-                const auto tagStr = entry["name"].get<std::string>();
-                if (auto candidate = parseVersion(tagStr))
-                {
-                    if (!bestVersion || *candidate > *bestVersion)
-                    {
-                        bestVersion = *candidate;
-                        bestTag = tagStr;
-                    }
-                }
-            }
-
-            if (bestVersion)
-            {
-                return Soundux::Objects::VersionStatus{SOUNDUX_VERSION, bestTag, *bestVersion > *local};
+                bestVersion = *candidate;
+                bestTag = tagStr;
             }
         }
     }
 
+    if (bestVersion)
+    {
+        return Soundux::Objects::VersionStatus{SOUNDUX_VERSION, bestTag, *bestVersion > *local};
+    }
+
     return std::nullopt;
+}
+
+void VersionCheck::checkAsync(QObject *context,
+                              std::function<void(std::optional<Soundux::Objects::VersionStatus>)> callback)
+{
+    if (!context || !callback)
+    {
+        return;
+    }
+
+    auto *manager = new QNetworkAccessManager(context);
+    QNetworkRequest request(QUrl(QStringLiteral("https://api.github.com/repos/7pxvr/Soundux-mod/tags")));
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Soundux/") + QStringLiteral(SOUNDUX_VERSION));
+    request.setRawHeader("Accept", "application/vnd.github+json");
+
+    auto *reply = manager->get(request);
+    QObject::connect(reply, &QNetworkReply::finished, context,
+                     [manager, reply, callback = std::move(callback)]() mutable {
+                         std::optional<Soundux::Objects::VersionStatus> status;
+                         if (reply->error() == QNetworkReply::NoError &&
+                             reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 200)
+                         {
+                             const auto body = reply->readAll();
+                             status = parseTagsJson(std::string(body.constData(), static_cast<std::size_t>(body.size())));
+                         }
+                         reply->deleteLater();
+                         manager->deleteLater();
+                         callback(std::move(status));
+                     });
 }

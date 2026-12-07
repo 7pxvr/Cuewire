@@ -64,6 +64,7 @@ namespace Soundux
             {
                 return false;
             }
+            virtual ~AudioBackend() = default;
         };
     } // namespace Objects
 } // namespace Soundux

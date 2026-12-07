@@ -1,7 +1,7 @@
 # Maintainer: 7pxvr
 
 pkgname=soundux-mod
-pkgver=0.3.0
+pkgver=0.3.1
 pkgrel=1
 pkgdesc="A cross-platform soundboard with native Wayland-focused fixes"
 arch=('x86_64')
@@ -14,11 +14,14 @@ depends=(
   'libx11'
   'libxi'
   'libxtst'
-  'openssl'
   'pipewire'
   'qt6-base'
   'qt6-svg'
   'zlib'
+)
+optdepends=(
+  'ffmpeg: audio recording, trimmed clip export, and drag-and-drop format conversion'
+  'yt-dlp: built-in URL audio downloader'
 )
 makedepends=(
   'cmake'

@@ -11,19 +11,26 @@ namespace Soundux::Objects
     const std::string Config::path = []() -> std::string {
 #if defined(__linux__)
         const auto *configPath = std::getenv("XDG_CONFIG_HOME"); // NOLINT
-        if (configPath)
+        if (configPath && *configPath != '\0')
         {
             return std::string(configPath) + "/Soundux/config.json";
         }
-        return std::string(std::getenv("HOME")) + "/.config/Soundux/config.json"; // NOLINT
+        const auto *homePath = std::getenv("HOME"); // NOLINT
+        if (homePath && *homePath != '\0')
+        {
+            return std::string(homePath) + "/.config/Soundux/config.json";
+        }
+        return "/tmp/soundux_config.json";
 #elif defined(_WIN32)
-        char *buffer;
-        std::size_t size;
-        _dupenv_s(&buffer, &size, "APPDATA");
-        auto rtn = std::string(buffer) + "\\Soundux\\config.json";
-        free(buffer);
-
-        return rtn;
+        char *buffer = nullptr;
+        std::size_t size = 0;
+        if (_dupenv_s(&buffer, &size, "APPDATA") == 0 && buffer)
+        {
+            auto rtn = std::string(buffer) + "\\Soundux\\config.json";
+            free(buffer);
+            return rtn;
+        }
+        return "config.json";
 #endif
     }();
 
@@ -31,14 +38,39 @@ namespace Soundux::Objects
     {
         try
         {
-            if (!std::filesystem::exists(path))
+            const std::string serialized = nlohmann::json(*this).dump();
+            const std::filesystem::path configFilePath(path);
+            if (!configFilePath.parent_path().empty())
             {
-                std::filesystem::path configFile(path);
-                std::filesystem::create_directories(configFile.parent_path());
+                std::filesystem::create_directories(configFilePath.parent_path());
             }
-            std::ofstream configFile(path);
-            configFile << nlohmann::json(*this).dump();
+
+            const std::filesystem::path tmpPath(path + ".tmp");
+            std::ofstream configFile(tmpPath, std::ios::binary | std::ios::trunc);
+            if (!configFile.is_open())
+            {
+                Fancy::fancy.logTime().failure() << "Failed to open config file for writing" << std::endl;
+                return;
+            }
+            configFile.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+            configFile.flush();
+            const bool writeOk = configFile.good();
             configFile.close();
+            if (!writeOk)
+            {
+                std::error_code ec;
+                std::filesystem::remove(tmpPath, ec);
+                Fancy::fancy.logTime().failure() << "Failed to write config file cleanly" << std::endl;
+                return;
+            }
+
+            std::error_code ec;
+            std::filesystem::rename(tmpPath, configFilePath, ec);
+            if (ec)
+            {
+                Fancy::fancy.logTime().failure() << "Failed to finalize config write: " << ec.message() << std::endl;
+                return;
+            }
             Fancy::fancy.logTime().success() << "Config written" << std::endl;
         }
         catch (const std::exception &e)

@@ -86,7 +86,6 @@ Please refer to your distro instructions on how to install
 - [pulseaudio](https://gitlab.freedesktop.org/pulseaudio/pulseaudio) / [pipewire](https://pipewire.org/) >= 0.3.26
 - Qt 6 Base and Qt 6 SVG
 - X11 libraries (`libx11`, `libxi`, `libxtst`) for legacy X11 hotkey/PTT support
-- OpenSSL
 - [yt-dlp](https://github.com/yt-dlp/yt-dlp) or [youtube-dl](https://youtube-dl.org/) & [ffmpeg](https://www.ffmpeg.org/) (optional, for downloader support)
 
 # 📥 Installation
@@ -111,19 +110,18 @@ Prebuilt release packages currently target pacman/Arch only. Build from source i
 - PulseAudio development headers
 - PipeWire development headers
 - X11 (`libx11`, `libxi`, `libxtst`) development headers
-- OpenSSL development headers
 - G++ >= 9
   - Some distros still have G++ versions < 9 in their repos, using them will result in a build failure (for more information refer to [#71](https://github.com/Soundux/Soundux/issues/71)).
 
 #### <img src="https://www.vectorlogo.zone/logos/debian/debian-icon.svg" height="20"/> Debian / <img src="https://www.vectorlogo.zone/logos/ubuntu/ubuntu-icon.svg" height="20"/> Ubuntu and derivatives
 ```sh
-sudo apt install git build-essential cmake qt6-base-dev qt6-base-dev-tools qt6-svg-plugins libx11-dev libxi-dev libxtst-dev libssl-dev libpulse-dev libpipewire-0.3-dev
+sudo apt install git build-essential cmake qt6-base-dev qt6-base-dev-tools qt6-svg-plugins libx11-dev libxi-dev libxtst-dev libpulse-dev libpipewire-0.3-dev
 ```
 > If you're on Ubuntu 20.04 or lower you might have to add the PipeWire PPA:
 > `sudo add-apt-repository ppa:pipewire-debian/pipewire-upstream`
 #### <img src="https://www.vectorlogo.zone/logos/getfedora/getfedora-icon.svg" height="20"> Fedora and derivatives
 ```sh
-sudo dnf install git cmake gcc-c++ qt6-qtbase-devel qt6-qtsvg libXi-devel libXtst-devel openssl-devel pulseaudio-libs-devel pipewire-devel
+sudo dnf install git cmake gcc-c++ qt6-qtbase-devel qt6-qtsvg libXi-devel libXtst-devel pulseaudio-libs-devel pipewire-devel
 ```
 
 ## 👷 Build

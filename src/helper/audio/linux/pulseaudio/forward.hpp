@@ -24,6 +24,7 @@ namespace Soundux
         pulse_forward_decl(mainloop_get_api);
         pulse_forward_decl(context_get_state);
         pulse_forward_decl(operation_get_state);
+        pulse_forward_decl(operation_unref);
         pulse_forward_decl(context_load_module);
         pulse_forward_decl(context_unload_module);
         pulse_forward_decl(context_get_server_info);

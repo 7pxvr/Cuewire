@@ -1,6 +1,7 @@
 #if defined(SOUNDUX_UI_QT)
 #include "qt_window.hpp"
 #include "dialogs.hpp"
+#include "soundpad_dialogs.hpp"
 #include <QAbstractSpinBox>
 #include <QAction>
 #include <QActionGroup>
@@ -11,11 +12,13 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QEvent>
+#include <QFileSystemWatcher>
 #include <QFrame>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
+#include <QInputDialog>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -25,7 +28,9 @@
 #include <QMessageBox>
 #include <QMetaObject>
 #include <QMimeData>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QProcess>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
@@ -57,6 +62,7 @@
 #include <helper/misc/misc.hpp>
 #include <helper/version/check.hpp>
 #include <sstream>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
@@ -189,8 +195,42 @@ namespace Soundux::Objects
             auto ext = path.extension().u8string();
             std::transform(ext.begin(), ext.end(), ext.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            return ext == ".mp3" || ext == ".wav" || ext == ".flac";
+            return ext == ".mp3" || ext == ".wav" || ext == ".flac" || ext == ".ogg";
         }
+
+        bool isConvertibleAudioPath(const std::filesystem::path &path)
+        {
+            auto ext = path.extension().u8string();
+            std::transform(ext.begin(), ext.end(), ext.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return ext == ".opus" || ext == ".m4a" || ext == ".aac" || ext == ".webm";
+        }
+
+        class MiddleClickPlayFilter : public QObject
+        {
+            std::function<void(const QPoint &)> handler;
+
+          public:
+            MiddleClickPlayFilter(std::function<void(const QPoint &)> onMiddleClick, QObject *parent = nullptr)
+                : QObject(parent), handler(std::move(onMiddleClick))
+            {
+            }
+
+          protected:
+            bool eventFilter(QObject *watched, QEvent *event) override
+            {
+                if (event->type() == QEvent::MouseButtonPress)
+                {
+                    auto *me = static_cast<QMouseEvent *>(event);
+                    if (me->button() == Qt::MiddleButton && handler)
+                    {
+                        handler(me->pos());
+                        return true;
+                    }
+                }
+                return QObject::eventFilter(watched, event);
+            }
+        };
 
         bool isTextInputWidget(QWidget *widget)
         {
@@ -223,6 +263,10 @@ namespace Soundux::Objects
           protected:
             bool eventFilter(QObject *watched, QEvent *event) override
             {
+                if (!Helpers::isWaylandSession())
+                {
+                    return false;
+                }
                 if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
                 {
                     return QObject::eventFilter(watched, event);
@@ -343,7 +387,8 @@ namespace Soundux::Objects
                     }
                     const std::filesystem::path path(url.toLocalFile().toStdString());
                     if (std::filesystem::is_directory(path, ec) ||
-                        (std::filesystem::is_regular_file(path, ec) && isSupportedAudioPath(path)))
+                        (std::filesystem::is_regular_file(path, ec) &&
+                         (isSupportedAudioPath(path) || isConvertibleAudioPath(path))))
                     {
                         event->acceptProposedAction();
                         return;
@@ -376,20 +421,23 @@ namespace Soundux::Objects
 
     void QtWindow::invokeOnMainThread(std::function<void()> fn)
     {
+        std::unique_lock<std::mutex> lock(appMutex);
         if (shuttingDown || !app)
         {
             return;
         }
         if (QThread::currentThread() == app->thread())
         {
+            lock.unlock();
             fn();
         }
         else
         {
+            auto alive = aliveToken;
             QMetaObject::invokeMethod(
                 app.get(),
-                [this, fn = std::move(fn)]() {
-                    if (!shuttingDown)
+                [this, alive, fn = std::move(fn)]() {
+                    if (alive && alive->load() && !shuttingDown)
                     {
                         fn();
                     }
@@ -437,6 +485,26 @@ namespace Soundux::Objects
             std::signal(SIGTERM, handleUnixSignal);
         }
 
+        if (Globals::gSingleInstance && Globals::gSingleInstance->fd() >= 0)
+        {
+            const int listenFd = Globals::gSingleInstance->fd();
+            instanceNotifier = new QSocketNotifier(listenFd, QSocketNotifier::Read, app.get());
+            QObject::connect(instanceNotifier, &QSocketNotifier::activated, app.get(), [this, listenFd] {
+                while (true)
+                {
+                    const int clientFd = ::accept4(listenFd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+                    if (clientFd < 0)
+                    {
+                        break;
+                    }
+                    char buf[64];
+                    [[maybe_unused]] const auto n = ::read(clientFd, buf, sizeof(buf));
+                    ::close(clientFd);
+                }
+                show();
+            });
+        }
+
         if (auto pulseBackend = std::dynamic_pointer_cast<PulseAudio>(Globals::gAudioBackend))
         {
             switchOnConnectBanner->setVisible(pulseBackend->switchOnConnectPresent());
@@ -450,6 +518,47 @@ namespace Soundux::Objects
         {
             Fancy::fancy.logTime().message() << "Native Qt6 Widgets Wayland UI initialized" << std::endl;
         }
+
+        tabFolderWatcher = new QFileSystemWatcher(app.get());
+        tabWatchDebounce = new QTimer(app.get());
+        tabWatchDebounce->setSingleShot(true);
+        tabWatchDebounce->setInterval(400);
+        QObject::connect(tabFolderWatcher, &QFileSystemWatcher::directoryChanged, app.get(),
+                         [this](const QString &changedDir) {
+                             dirtyWatchedPaths.insert(changedDir.toStdString());
+                             if (!dirtyWatchedPaths.empty() && tabWatchDebounce)
+                             {
+                                 tabWatchDebounce->start();
+                             }
+                         });
+        QObject::connect(tabWatchDebounce, &QTimer::timeout, app.get(), [this] {
+            if (shuttingDown)
+            {
+                return;
+            }
+            const auto dirty = std::move(dirtyWatchedPaths);
+            dirtyWatchedPaths.clear();
+            bool refreshed = false;
+            for (const auto &tab : Globals::gData.getTabs())
+            {
+                for (const auto &p : dirty)
+                {
+                    std::error_code ec;
+                    if (tab.path == p || std::filesystem::equivalent(tab.path, p, ec))
+                    {
+                        refreshTab(tab.id);
+                        refreshed = true;
+                        break;
+                    }
+                }
+            }
+            if (refreshed)
+            {
+                rebuildTabs();
+                rebuildSounds();
+            }
+        });
+        syncTabFolderWatcher();
 
         Globals::gHotKeys.refreshWaylandGlobalShortcuts();
         refreshAudioApps(true);
@@ -523,6 +632,15 @@ namespace Soundux::Objects
 
         auto *audioMenu = mb->addMenu(QObject::tr("&Audio"));
         audioMenu->addAction(
+            themeOrStandardIcon(QStringLiteral("media-playlist-shuffle"), QStyle::SP_MediaSeekForward,
+                                mainWindow.get()),
+            QObject::tr("Play &Random Sound"), QKeySequence(QStringLiteral("Ctrl+R")), [this] {
+                if (auto ps = playRandomSound())
+                {
+                    addOrUpdatePlayingRow(*ps);
+                }
+            });
+        audioMenu->addAction(
             themeOrStandardIcon(QStringLiteral("media-playback-stop"), QStyle::SP_MediaStop, mainWindow.get()),
             QObject::tr("&Stop All Sounds"), [this] {
                 stopSounds();
@@ -545,6 +663,11 @@ namespace Soundux::Objects
             QObject::tr("&Refresh Audio Applications"), [this] { refreshAudioApps(true); });
 
         auto *toolsMenu = mb->addMenu(QObject::tr("&Tools"));
+        toolsMenu->addAction(
+            themeOrStandardIcon(QStringLiteral("media-record"), QStyle::SP_DialogNoButton, mainWindow.get()),
+            QObject::tr("&Audio Recorder..."), [this] { openRecorderDialog(); });
+        toolsMenu->addAction(QObject::tr("&Hotkey Overview..."), QKeySequence(QStringLiteral("Ctrl+K")),
+                             [this] { openHotkeyOverview(); });
         toolsMenu->addAction(
             themeOrStandardIcon(QStringLiteral("download"), QStyle::SP_ArrowDown, mainWindow.get()),
             QObject::tr("&Downloader (yt-dlp / youtube-dl)..."), [this] {
@@ -611,14 +734,28 @@ namespace Soundux::Objects
         searchEdit = new QLineEdit(toolbar);
         searchEdit->setPlaceholderText(QObject::tr("Search sounds... (Ctrl+F)"));
         searchEdit->setClearButtonEnabled(true);
-        searchEdit->setMinimumWidth(200);
-        searchEdit->setMaximumWidth(340);
+        searchEdit->setMinimumWidth(180);
+        searchEdit->setMaximumWidth(280);
         searchEdit->addAction(QIcon::fromTheme(QStringLiteral("edit-find")), QLineEdit::LeadingPosition);
         toolbar->addWidget(searchEdit);
+
+        searchAllTabsBtn = new QToolButton(toolbar);
+        searchAllTabsBtn->setText(QObject::tr("All Tabs"));
+        searchAllTabsBtn->setCheckable(true);
+        searchAllTabsBtn->setChecked(true);
+        searchAllTabsBtn->setAutoRaise(true);
+        searchAllTabsBtn->setToolTip(QObject::tr("Search across all folder tabs instead of only the current tab"));
+        toolbar->addWidget(searchAllTabsBtn);
 
         auto *spacer = new QWidget(toolbar);
         spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         toolbar->addWidget(spacer);
+
+        sequenceModeCombo = new QComboBox(toolbar);
+        sequenceModeCombo->addItems(
+            {QObject::tr("Single"), QObject::tr("Play Next"), QObject::tr("Loop Tab")});
+        sequenceModeCombo->setToolTip(QObject::tr("Playback sequence mode"));
+        toolbar->addWidget(sequenceModeCombo);
 
         sortModeCombo = new QComboBox(toolbar);
         sortModeCombo->addItems(
@@ -633,6 +770,14 @@ namespace Soundux::Objects
 
         toolbar->addSeparator();
 
+        auto *randomAct = toolbar->addAction(
+            themeOrStandardIcon(QStringLiteral("media-playlist-shuffle"), QStyle::SP_MediaSeekForward, mainWindow.get()),
+            QObject::tr("Random"));
+        randomAct->setToolTip(QObject::tr("Play a random sound from the active tab (Ctrl+R)"));
+        auto *recordAct = toolbar->addAction(
+            themeOrStandardIcon(QStringLiteral("media-record"), QStyle::SP_MediaPlay, mainWindow.get()),
+            QObject::tr("Record"));
+        recordAct->setToolTip(QObject::tr("Record audio clip into active tab"));
         auto *passthroughAct =
             toolbar->addAction(themeOrStandardIcon(QStringLiteral("audio-card"), QStyle::SP_MediaVolume, mainWindow.get()),
                                QObject::tr("Passthrough"));
@@ -642,6 +787,14 @@ namespace Soundux::Objects
         auto *settingsAct = toolbar->addAction(
             themeOrStandardIcon(QStringLiteral("configure"), QStyle::SP_FileDialogDetailedView, mainWindow.get()),
             QObject::tr("Settings"));
+
+        QObject::connect(randomAct, &QAction::triggered, mainWindow.get(), [this] {
+            if (auto ps = playRandomSound())
+            {
+                addOrUpdatePlayingRow(*ps);
+            }
+        });
+        QObject::connect(recordAct, &QAction::triggered, mainWindow.get(), [this] { openRecorderDialog(); });
 
         QObject::connect(passthroughAct, &QAction::triggered, mainWindow.get(), [this] {
             if (!passthroughDialog)
@@ -826,7 +979,7 @@ namespace Soundux::Objects
 
         auto *outputHeaderRow = new QHBoxLayout();
         outputHeaderRow->setContentsMargins(0, 0, 0, 0);
-        outputHeaderRow->setSpacing(4);
+        outputHeaderRow->setSpacing(6);
         outputsHeaderLabel = new QLabel(QObject::tr("Output:"), bottomFrame);
         outputHeaderRow->addWidget(outputsHeaderLabel);
 
@@ -837,6 +990,26 @@ namespace Soundux::Objects
         refreshOutputsBtn->setAutoRaise(true);
         refreshOutputsBtn->setIconSize(QSize(14, 14));
         outputHeaderRow->addWidget(refreshOutputsBtn);
+
+        defaultMicBtn = new QToolButton(bottomFrame);
+        defaultMicBtn->setText(QObject::tr("Default Mic"));
+        defaultMicBtn->setCheckable(true);
+        defaultMicBtn->setToolTip(
+            QObject::tr("Route audio through Soundux as default microphone (all voice apps). Uncheck to select "
+                        "individual apps."));
+        outputHeaderRow->addWidget(defaultMicBtn);
+
+        routingModeCombo = new QComboBox(bottomFrame);
+        routingModeCombo->addItems(
+            {QObject::tr("Speakers + Mic"), QObject::tr("Speakers Only"), QObject::tr("Mic Only")});
+        routingModeCombo->setToolTip(QObject::tr("Where sounds are routed (Shift+Click or Middle-Click previews locally)"));
+        outputHeaderRow->addWidget(routingModeCombo);
+
+        liveStatusLabel = new QLabel(QObject::tr("Idle"), bottomFrame);
+        liveStatusLabel->setAlignment(Qt::AlignCenter);
+        liveStatusLabel->setMinimumWidth(68);
+        outputHeaderRow->addWidget(liveStatusLabel);
+
         outputHeaderRow->addStretch(1);
         outputCol->addLayout(outputHeaderRow);
 
@@ -872,11 +1045,15 @@ namespace Soundux::Objects
         mixerGrid->setVerticalSpacing(4);
         mixerGrid->setColumnStretch(1, 1);
 
-        auto *localText = new QLabel(QObject::tr("Local:"), bottomFrame);
-        localText->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        localMuteBtn = new QToolButton(bottomFrame);
+        localMuteBtn->setText(QObject::tr("Local:"));
+        localMuteBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        localMuteBtn->setCheckable(true);
+        localMuteBtn->setAutoRaise(true);
+        localMuteBtn->setToolTip(QObject::tr("Click to mute/unmute local playback"));
         localVolSlider = new QSlider(Qt::Horizontal, bottomFrame);
         localVolSlider->setRange(0, 100);
-        localVolSlider->setMinimumWidth(140);
+        localVolSlider->setMinimumWidth(130);
         localVolLabel = new QLabel(QStringLiteral("50%"), bottomFrame);
         localVolLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         localVolLabel->setMinimumWidth(36);
@@ -885,29 +1062,47 @@ namespace Soundux::Objects
         syncVolBtn->setCheckable(true);
         syncVolBtn->setToolTip(QObject::tr("Sync local and remote volumes"));
 
-        auto *remoteText = new QLabel(QObject::tr("Remote:"), bottomFrame);
-        remoteText->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        remoteMuteBtn = new QToolButton(bottomFrame);
+        remoteMuteBtn->setText(QObject::tr("Remote:"));
+        remoteMuteBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        remoteMuteBtn->setCheckable(true);
+        remoteMuteBtn->setAutoRaise(true);
+        remoteMuteBtn->setToolTip(QObject::tr("Click to mute/unmute remote (call) playback"));
         remoteVolSlider = new QSlider(Qt::Horizontal, bottomFrame);
         remoteVolSlider->setRange(0, 100);
-        remoteVolSlider->setMinimumWidth(140);
+        remoteVolSlider->setMinimumWidth(130);
         remoteVolLabel = new QLabel(QStringLiteral("100%"), bottomFrame);
         remoteVolLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         remoteVolLabel->setMinimumWidth(36);
 
+        auto *playbackBtnsRow = new QHBoxLayout();
+        playbackBtnsRow->setContentsMargins(0, 0, 0, 0);
+        playbackBtnsRow->setSpacing(4);
+
+        pauseAllBtn = new QPushButton(
+            themeOrStandardIcon(QStringLiteral("media-playback-pause"), QStyle::SP_MediaPause, bottomFrame),
+            QObject::tr("Pause"), bottomFrame);
+        pauseAllBtn->setEnabled(false);
+        pauseAllBtn->setToolTip(QObject::tr("Pause / resume all playing sounds (Space)"));
+
         stopAllBtn = new QPushButton(
             themeOrStandardIcon(QStringLiteral("media-playback-stop"), QStyle::SP_MediaStop, bottomFrame),
-            QObject::tr("Stop All"), bottomFrame);
+            QObject::tr("Stop"), bottomFrame);
         stopAllBtn->setEnabled(false);
+        stopAllBtn->setToolTip(QObject::tr("Stop all playing sounds"));
 
-        mixerGrid->addWidget(localText, 0, 0);
+        playbackBtnsRow->addWidget(pauseAllBtn);
+        playbackBtnsRow->addWidget(stopAllBtn);
+
+        mixerGrid->addWidget(localMuteBtn, 0, 0);
         mixerGrid->addWidget(localVolSlider, 0, 1);
         mixerGrid->addWidget(localVolLabel, 0, 2);
         mixerGrid->addWidget(syncVolBtn, 0, 3);
 
-        mixerGrid->addWidget(remoteText, 1, 0);
+        mixerGrid->addWidget(remoteMuteBtn, 1, 0);
         mixerGrid->addWidget(remoteVolSlider, 1, 1);
         mixerGrid->addWidget(remoteVolLabel, 1, 2);
-        mixerGrid->addWidget(stopAllBtn, 1, 3);
+        mixerGrid->addLayout(playbackBtnsRow, 1, 3);
 
         bottomLayout->addLayout(mixerGrid, 2);
         mainLayout->addWidget(bottomFrame);
@@ -929,11 +1124,60 @@ namespace Soundux::Objects
             if (!searchEdit->hasFocus())
             {
                 toggleSoundPlayback();
+                for (const auto &ps : Globals::gAudio.getPlayingSounds())
+                {
+                    if (!isGroupedRemoteSound(ps.id))
+                    {
+                        updatePlayingRowProgress(ps);
+                    }
+                }
+                updateLiveAndPlaybackControls();
             }
         });
 
         // ---- Signal Wiring ----
         QObject::connect(searchEdit, &QLineEdit::textChanged, mainWindow.get(), [this] { rebuildSounds(); });
+        QObject::connect(searchAllTabsBtn, &QToolButton::toggled, mainWindow.get(), [this] { rebuildSounds(); });
+
+        QObject::connect(sequenceModeCombo, qOverload<int>(&QComboBox::activated), mainWindow.get(), [this](int idx) {
+            auto next = Globals::gSettings;
+            next.sequenceMode = static_cast<Enums::SequenceMode>(idx);
+            applySettingsFromUi(next);
+        });
+
+        QObject::connect(defaultMicBtn, &QToolButton::toggled, mainWindow.get(), [this](bool checked) {
+            auto next = Globals::gSettings;
+            next.useAsDefaultDevice = checked;
+            applySettingsFromUi(next);
+        });
+
+        QObject::connect(routingModeCombo, qOverload<int>(&QComboBox::activated), mainWindow.get(), [this](int idx) {
+            auto next = Globals::gSettings;
+            next.playbackMode = static_cast<Enums::PlaybackMode>(idx);
+            applySettingsFromUi(next);
+        });
+
+        QObject::connect(localMuteBtn, &QToolButton::toggled, mainWindow.get(), [this](bool muted) {
+            auto next = Globals::gSettings;
+            next.localMuted = muted;
+            applySettingsFromUi(next);
+        });
+        QObject::connect(remoteMuteBtn, &QToolButton::toggled, mainWindow.get(), [this](bool muted) {
+            auto next = Globals::gSettings;
+            next.remoteMuted = muted;
+            applySettingsFromUi(next);
+        });
+        QObject::connect(pauseAllBtn, &QPushButton::clicked, mainWindow.get(), [this] {
+            toggleSoundPlayback();
+            for (const auto &ps : Globals::gAudio.getPlayingSounds())
+            {
+                if (!isGroupedRemoteSound(ps.id))
+                {
+                    updatePlayingRowProgress(ps);
+                }
+            }
+            updateLiveAndPlaybackControls();
+        });
         QObject::connect(searchEdit, &QLineEdit::returnPressed, mainWindow.get(), [this] {
             if (listTree->topLevelItemCount() > 0)
             {
@@ -996,8 +1240,13 @@ namespace Soundux::Objects
             order.insert(order.begin() + to, moved);
             changeTabOrder(order);
             Globals::gSettings.selectedTab = static_cast<std::uint32_t>(to);
-            rebuildTabs();
-            rebuildSounds();
+            QTimer::singleShot(0, tabBar, [this] {
+                if (!shuttingDown)
+                {
+                    rebuildTabs();
+                    rebuildSounds();
+                }
+            });
         });
 
         QObject::connect(tabBar, &QWidget::customContextMenuRequested, mainWindow.get(), [this](const QPoint &pos) {
@@ -1022,11 +1271,20 @@ namespace Soundux::Objects
                 {
                     Globals::gSettings.selectedTab = 0;
                 }
-                else if (Globals::gSettings.selectedTab >= remaining.size())
+                else
                 {
-                    Globals::gSettings.selectedTab = static_cast<std::uint32_t>(remaining.size() - 1);
+                    if (static_cast<std::uint32_t>(idx) < Globals::gSettings.selectedTab &&
+                        Globals::gSettings.selectedTab > 0)
+                    {
+                        --Globals::gSettings.selectedTab;
+                    }
+                    if (Globals::gSettings.selectedTab >= remaining.size())
+                    {
+                        Globals::gSettings.selectedTab = static_cast<std::uint32_t>(remaining.size() - 1);
+                    }
                 }
                 rebuildTabs();
+                syncControlsFromSettings();
                 rebuildSounds();
             });
             menu.exec(tabBar->mapToGlobal(pos));
@@ -1071,11 +1329,27 @@ namespace Soundux::Objects
                                  }
                                  return;
                              }
-                             if (auto ps = playSound(id))
+                             const auto modeOverride = (QApplication::keyboardModifiers() & Qt::ShiftModifier)
+                                                           ? std::optional<Enums::PlaybackMode>(Enums::PlaybackMode::LocalOnly)
+                                                           : std::nullopt;
+                             if (auto ps = playSound(id, modeOverride))
                              {
                                  addOrUpdatePlayingRow(*ps);
                              }
                          });
+
+        listTree->viewport()->installEventFilter(new MiddleClickPlayFilter(
+            [this](const QPoint &pos) {
+                if (auto *item = listTree->itemAt(pos))
+                {
+                    const auto id = item->data(0, Qt::UserRole).toUInt();
+                    if (auto ps = playSound(id, Enums::PlaybackMode::LocalOnly))
+                    {
+                        addOrUpdatePlayingRow(*ps);
+                    }
+                }
+            },
+            listTree));
 
         QObject::connect(listTree, &QWidget::customContextMenuRequested, mainWindow.get(), [this](const QPoint &pos) {
             if (auto *item = listTree->itemAt(pos))
@@ -1106,11 +1380,27 @@ namespace Soundux::Objects
                 return;
             }
             const auto id = item->data(Qt::UserRole).toUInt();
-            if (auto ps = playSound(id))
+            const auto modeOverride = (QApplication::keyboardModifiers() & Qt::ShiftModifier)
+                                          ? std::optional<Enums::PlaybackMode>(Enums::PlaybackMode::LocalOnly)
+                                          : std::nullopt;
+            if (auto ps = playSound(id, modeOverride))
             {
                 addOrUpdatePlayingRow(*ps);
             }
         });
+
+        gridList->viewport()->installEventFilter(new MiddleClickPlayFilter(
+            [this](const QPoint &pos) {
+                if (auto *item = gridList->itemAt(pos))
+                {
+                    const auto id = item->data(Qt::UserRole).toUInt();
+                    if (auto ps = playSound(id, Enums::PlaybackMode::LocalOnly))
+                    {
+                        addOrUpdatePlayingRow(*ps);
+                    }
+                }
+            },
+            gridList));
 
         auto playSelectedGridItem = [this] {
             if (auto *item = gridList->currentItem())
@@ -1356,7 +1646,8 @@ namespace Soundux::Objects
         }
         audioAppSignature = std::move(nextSig);
 
-        if (!Globals::gSettings.useAsDefaultDevice && Globals::gSettings.outputs.empty() && !outputs.empty())
+        if (!userDeselectedAllOutputs && !Globals::gSettings.useAsDefaultDevice &&
+            Globals::gSettings.outputs.empty() && !outputs.empty())
         {
             auto defaultOutput = std::find_if(outputs.begin(), outputs.end(), [](const auto &output) {
                 return output->isActive &&
@@ -1370,7 +1661,9 @@ namespace Soundux::Objects
             }
         }
 
-        if (Globals::gAudioBackend && !Globals::gAudio.getPlayingSounds().empty())
+        if (const auto playing = Globals::gAudio.getPlayingSounds();
+            Globals::gAudioBackend &&
+            std::any_of(playing.begin(), playing.end(), [](const PlayingSound &s) { return !s.playbackDevice.isDefault; }))
         {
             if (Globals::gSettings.useAsDefaultDevice)
             {
@@ -1407,8 +1700,7 @@ namespace Soundux::Objects
             delete child;
         }
 
-        outputsHeaderLabel->setText(Globals::gSettings.useAsDefaultDevice ? QObject::tr("Output (Default Mic):")
-                                                                          : QObject::tr("Output:"));
+        outputsHeaderLabel->setText(QObject::tr("Output:"));
 
         if (outputs.empty())
         {
@@ -1437,7 +1729,11 @@ namespace Soundux::Objects
                 btn->setCheckable(true);
                 btn->setChecked(selected);
                 btn->setEnabled(!Globals::gSettings.useAsDefaultDevice);
-                if (!output->isActive)
+                if (Globals::gSettings.useAsDefaultDevice)
+                {
+                    btn->setToolTip(QObject::tr("Uncheck 'Default Mic' above to select individual apps"));
+                }
+                else if (!output->isActive)
                 {
                     QFont f = btn->font();
                     f.setItalic(true);
@@ -1460,6 +1756,14 @@ namespace Soundux::Objects
                         }
                         next.outputs.emplace_back(appId);
                     }
+                    if (!checked && next.outputs.empty())
+                    {
+                        userDeselectedAllOutputs = true;
+                    }
+                    else if (checked)
+                    {
+                        userDeselectedAllOutputs = false;
+                    }
                     applySettingsFromUi(next);
                 });
 
@@ -1476,20 +1780,15 @@ namespace Soundux::Objects
 
     void QtWindow::checkVersionAsync()
     {
-        std::thread([this] {
-            if (auto status = VersionCheck::getStatus(); status && status->outdated)
+        VersionCheck::checkAsync(app.get(), [this](std::optional<VersionStatus> status) {
+            if (status && status->outdated && updateBanner && updateBannerLabel)
             {
                 const auto latest = QString::fromStdString(status->latest);
-                invokeOnMainThread([this, latest] {
-                    if (updateBanner && updateBannerLabel)
-                    {
-                        updateBannerLabel->setText(QObject::tr("Update available: %1 (installed: %2)")
-                                                       .arg(latest, QStringLiteral(SOUNDUX_VERSION)));
-                        updateBanner->setVisible(true);
-                    }
-                });
+                updateBannerLabel->setText(
+                    QObject::tr("Update available: %1 (installed: %2)").arg(latest, QStringLiteral(SOUNDUX_VERSION)));
+                updateBanner->setVisible(true);
             }
-        }).detach();
+        });
     }
 
     void QtWindow::rebuildTabs()
@@ -1520,40 +1819,160 @@ namespace Soundux::Objects
         tabBar->blockSignals(oldBlock);
         favoritesBtn->setChecked(Globals::gData.isOnFavorites);
         sortModeCombo->setEnabled(!Globals::gData.isOnFavorites && !tabs.empty());
+        syncTabFolderWatcher();
+    }
+
+    void QtWindow::syncTabFolderWatcher()
+    {
+        if (!tabFolderWatcher)
+        {
+            return;
+        }
+        QStringList currentDirs = tabFolderWatcher->directories();
+        std::sort(currentDirs.begin(), currentDirs.end());
+
+        QStringList nextDirs;
+        std::error_code ec;
+        for (const auto &tab : Globals::gData.getTabs())
+        {
+            if (std::filesystem::is_directory(tab.path, ec))
+            {
+                nextDirs.append(QString::fromStdString(tab.path));
+            }
+        }
+        std::sort(nextDirs.begin(), nextDirs.end());
+        nextDirs.erase(std::unique(nextDirs.begin(), nextDirs.end()), nextDirs.end());
+
+        if (currentDirs == nextDirs)
+        {
+            return;
+        }
+
+        QStringList toRemove;
+        for (const auto &d : currentDirs)
+        {
+            if (!std::binary_search(nextDirs.begin(), nextDirs.end(), d))
+            {
+                toRemove.append(d);
+            }
+        }
+        QStringList toAdd;
+        for (const auto &d : nextDirs)
+        {
+            if (!std::binary_search(currentDirs.begin(), currentDirs.end(), d))
+            {
+                toAdd.append(d);
+            }
+        }
+
+        if (!toRemove.isEmpty())
+        {
+            tabFolderWatcher->removePaths(toRemove);
+        }
+        if (!toAdd.isEmpty())
+        {
+            tabFolderWatcher->addPaths(toAdd);
+        }
     }
 
     void QtWindow::rebuildSounds()
     {
         std::vector<Sound> sounds;
         const auto query = searchEdit ? searchEdit->text().trimmed().toLower() : QString();
+        const bool searchAll = !searchAllTabsBtn || searchAllTabsBtn->isChecked();
 
         if (!query.isEmpty())
         {
-            auto scopedSounds = Globals::gSounds.scoped();
-            for (const auto &[id, soundRef] : *scopedSounds)
+            if (searchAll)
             {
-                const auto &sound = soundRef.get();
-                if (QString::fromStdString(sound.name).toLower().contains(query))
+                auto scopedSounds = Globals::gSounds.scoped();
+                for (const auto &[id, soundRef] : *scopedSounds)
                 {
-                    sounds.emplace_back(sound);
+                    const auto &sound = soundRef.get();
+                    if (QString::fromStdString(sound.name).toLower().contains(query))
+                    {
+                        sounds.emplace_back(sound);
+                    }
+                }
+                std::sort(sounds.begin(), sounds.end(), [](const Sound &a, const Sound &b) { return a.name < b.name; });
+            }
+            else
+            {
+                std::vector<Sound> pool;
+                if (Globals::gData.isOnFavorites)
+                {
+                    pool = Globals::gData.getFavorites();
+                }
+                else if (!Globals::gData.getTabs().empty())
+                {
+                    if (auto tab = Globals::gData.getTab(Globals::gSettings.selectedTab))
+                    {
+                        pool = tab->sounds;
+                    }
+                }
+                for (const auto &sound : pool)
+                {
+                    if (QString::fromStdString(sound.name).toLower().contains(query))
+                    {
+                        sounds.emplace_back(sound);
+                    }
                 }
             }
-            std::sort(sounds.begin(), sounds.end(), [](const Sound &a, const Sound &b) { return a.name < b.name; });
         }
         else if (Globals::gData.isOnFavorites)
         {
             sounds = Globals::gData.getFavorites();
         }
-        else if (auto tab = Globals::gData.getTab(Globals::gSettings.selectedTab))
+        else if (!Globals::gData.getTabs().empty())
         {
-            sounds = tab->sounds;
+            if (auto tab = Globals::gData.getTab(Globals::gSettings.selectedTab))
+            {
+                sounds = tab->sounds;
+            }
         }
+
+        auto buildTooltip = [](const Sound &sound, const std::string &hk) -> QString {
+            QStringList tips;
+            tips << QString::fromStdString(sound.name);
+            if (!hk.empty())
+            {
+                tips << QObject::tr("Hotkey: %1").arg(QString::fromStdString(hk));
+            }
+            if (sound.localVolume || sound.remoteVolume)
+            {
+                tips << QObject::tr("Volume: Local %1% / Remote %2%")
+                            .arg(sound.localVolume.value_or(Globals::gSettings.localVolume))
+                            .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
+            }
+            if (sound.startMs || sound.endMs)
+            {
+                tips << QObject::tr("Trimmed (%1s - %2)")
+                            .arg(static_cast<double>(sound.startMs.value_or(0)) / 1000.0, 0, 'f', 2)
+                            .arg(sound.endMs
+                                     ? QString::number(static_cast<double>(*sound.endMs) / 1000.0, 'f', 2) +
+                                           QLatin1Char('s')
+                                     : QObject::tr("end"));
+            }
+            if (sound.loudnessDb)
+            {
+                tips << QObject::tr("Measured loudness: %1 dB").arg(*sound.loudnessDb, 0, 'f', 1);
+            }
+            tips << QObject::tr("Tip: Middle-click or Shift+Click to preview locally");
+            return tips.join(QLatin1Char('\n'));
+        };
 
         // Populate list view
         listTree->clear();
         for (const auto &sound : sounds)
         {
             const auto hk = Globals::gHotKeys.getKeySequence(sound.hotkeys);
+            const bool isTrimmed = sound.startMs.has_value() || sound.endMs.has_value();
+            QString displayName = QString::fromStdString(sound.name);
+            if (isTrimmed)
+            {
+                displayName += QStringLiteral("  ✂");
+            }
+
             QString volText;
             if (sound.localVolume || sound.remoteVolume)
             {
@@ -1562,11 +1981,16 @@ namespace Soundux::Objects
                               .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
             }
             auto *item = new QTreeWidgetItem(listTree);
-            item->setText(0, QString::fromStdString(sound.name));
+            item->setText(0, displayName);
             item->setText(1, QString::fromStdString(hk));
             item->setText(2, volText);
             item->setText(3, sound.isFavorite ? QStringLiteral("★") : QStringLiteral("☆"));
             item->setTextAlignment(3, Qt::AlignCenter);
+            const QString tip = buildTooltip(sound, hk);
+            for (int c = 0; c < 4; ++c)
+            {
+                item->setToolTip(c, tip);
+            }
             item->setData(0, Qt::UserRole, static_cast<unsigned int>(sound.id));
         }
 
@@ -1578,15 +2002,27 @@ namespace Soundux::Objects
         for (const auto &sound : sounds)
         {
             const auto hk = Globals::gHotKeys.getKeySequence(sound.hotkeys);
+            const bool isTrimmed = sound.startMs.has_value() || sound.endMs.has_value();
             QString text = QString::fromStdString(sound.name);
+            if (isTrimmed)
+            {
+                text += QStringLiteral(" ✂");
+            }
             if (!hk.empty())
             {
                 text += QStringLiteral("\n[") + QString::fromStdString(hk) + QLatin1Char(']');
+            }
+            if (sound.localVolume || sound.remoteVolume)
+            {
+                text += QStringLiteral("\n(%1%/%2%)")
+                            .arg(sound.localVolume.value_or(Globals::gSettings.localVolume))
+                            .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
             }
             auto *item = new QListWidgetItem(text, gridList);
             item->setData(Qt::UserRole, static_cast<unsigned int>(sound.id));
             item->setTextAlignment(isLaunchpad ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter));
             item->setSizeHint(isLaunchpad ? QSize(110, 84) : QSize(180, 64));
+            item->setToolTip(buildTooltip(sound, hk));
             if (sound.isFavorite)
             {
                 item->setIcon(QIcon::fromTheme(QStringLiteral("starred")));
@@ -1614,7 +2050,7 @@ namespace Soundux::Objects
             else
             {
                 emptyStateLabel->setText(
-                    QObject::tr("This folder has no supported audio files (.mp3, .wav, .flac)"));
+                    QObject::tr("This folder has no supported audio files (.mp3, .wav, .flac, .ogg)"));
                 emptyStateAddBtn->setVisible(false);
             }
             viewStack->setCurrentIndex(2);
@@ -1643,6 +2079,7 @@ namespace Soundux::Objects
     {
         std::vector<Tab> addedTabs;
         std::vector<std::filesystem::path> audioFiles;
+        std::vector<std::filesystem::path> convertibleFiles;
         std::error_code ec;
 
         for (const auto &url : urls)
@@ -1657,9 +2094,16 @@ namespace Soundux::Objects
                 auto tabs = addTabFromPath(path.string());
                 addedTabs.insert(addedTabs.end(), tabs.begin(), tabs.end());
             }
-            else if (std::filesystem::is_regular_file(path, ec) && isSupportedAudioPath(path))
+            else if (std::filesystem::is_regular_file(path, ec))
             {
-                audioFiles.emplace_back(path);
+                if (isSupportedAudioPath(path))
+                {
+                    audioFiles.emplace_back(path);
+                }
+                else if (isConvertibleAudioPath(path))
+                {
+                    convertibleFiles.emplace_back(path);
+                }
             }
         }
 
@@ -1669,7 +2113,7 @@ namespace Soundux::Objects
             showStatusMessage(QObject::tr("Added %1 folder tab(s)").arg(addedTabs.size()), false);
         }
 
-        if (!audioFiles.empty())
+        if (!audioFiles.empty() || !convertibleFiles.empty())
         {
             auto targetTab = Globals::gData.isOnFavorites
                                  ? std::optional<Tab>{}
@@ -1699,9 +2143,66 @@ namespace Soundux::Objects
                     QObject::tr("Added %1 sound(s) to %2").arg(copiedCount).arg(QString::fromStdString(targetTab->name)),
                     false);
             }
-            else
+            else if (convertibleFiles.empty())
             {
                 showStatusMessage(QObject::tr("Dropped audio file(s) already exist or could not be copied"), true);
+            }
+
+            if (!convertibleFiles.empty())
+            {
+                if (!Helpers::run("ffmpeg", {"-version"}))
+                {
+                    showStatusMessage(QObject::tr("ffmpeg is required to import .opus/.m4a/.aac/.webm files"), true);
+                    return;
+                }
+                const auto tabId = targetTab->id;
+                const auto tabName = QString::fromStdString(targetTab->name);
+                showStatusMessage(QObject::tr("Converting %1 file(s) to .ogg...").arg(convertibleFiles.size()), false);
+                auto alive = aliveToken;
+                std::thread([this, alive, files = std::move(convertibleFiles), destDir, tabId, tabName] {
+                    std::size_t converted = 0;
+                    std::error_code localEc;
+                    for (const auto &src : files)
+                    {
+                        auto outPath = destDir / (src.stem().u8string() + ".ogg");
+                        if (std::filesystem::exists(outPath, localEc))
+                        {
+                            continue;
+                        }
+                        QProcess proc;
+                        const QStringList args = {QStringLiteral("-y"),
+                                                  QStringLiteral("-i"),
+                                                  QString::fromStdString(src.u8string()),
+                                                  QStringLiteral("-vn"),
+                                                  QStringLiteral("-c:a"),
+                                                  QStringLiteral("libvorbis"),
+                                                  QStringLiteral("-q:a"),
+                                                  QStringLiteral("5"),
+                                                  QString::fromStdString(outPath.u8string())};
+                        proc.start(QStringLiteral("ffmpeg"), args);
+                        if (proc.waitForStarted(5000) && proc.waitForFinished(-1) &&
+                            proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0)
+                        {
+                            ++converted;
+                        }
+                    }
+                    if (!alive || !alive->load())
+                    {
+                        return;
+                    }
+                    invokeOnMainThread([this, tabId, tabName, converted] {
+                        if (converted > 0)
+                        {
+                            refreshTabById(tabId);
+                            showStatusMessage(
+                                QObject::tr("Imported & converted %1 file(s) to %2").arg(converted).arg(tabName), false);
+                        }
+                        else
+                        {
+                            showStatusMessage(QObject::tr("Dropped files already exist or conversion failed"), true);
+                        }
+                    });
+                }).detach();
             }
         }
     }
@@ -1760,13 +2261,45 @@ namespace Soundux::Objects
         };
 
         blockAndSet(viewModeCombo, [&] { viewModeCombo->setCurrentIndex(static_cast<int>(s.viewMode)); });
+        if (sequenceModeCombo)
+        {
+            blockAndSet(sequenceModeCombo, [&] { sequenceModeCombo->setCurrentIndex(static_cast<int>(s.sequenceMode)); });
+        }
+        if (defaultMicBtn)
+        {
+            blockAndSet(defaultMicBtn, [&] { defaultMicBtn->setChecked(s.useAsDefaultDevice); });
+        }
+        if (routingModeCombo)
+        {
+            blockAndSet(routingModeCombo, [&] { routingModeCombo->setCurrentIndex(static_cast<int>(s.playbackMode)); });
+        }
         blockAndSet(localVolSlider, [&] { localVolSlider->setValue(s.localVolume); });
         localVolLabel->setText(QString::number(s.localVolume) + QLatin1Char('%'));
         blockAndSet(remoteVolSlider, [&] { remoteVolSlider->setValue(s.remoteVolume); });
         remoteVolLabel->setText(QString::number(s.remoteVolume) + QLatin1Char('%'));
         blockAndSet(syncVolBtn, [&] { syncVolBtn->setChecked(s.syncVolumes); });
 
-        if (!Globals::gData.isOnFavorites)
+        if (localMuteBtn)
+        {
+            blockAndSet(localMuteBtn, [&] {
+                localMuteBtn->setChecked(s.localMuted);
+                localMuteBtn->setIcon(themeOrStandardIcon(
+                    s.localMuted ? QStringLiteral("audio-volume-muted") : QStringLiteral("audio-volume-high"),
+                    s.localMuted ? QStyle::SP_MediaVolumeMuted : QStyle::SP_MediaVolume, mainWindow.get()));
+            });
+        }
+        if (remoteMuteBtn)
+        {
+            blockAndSet(remoteMuteBtn, [&] {
+                remoteMuteBtn->setChecked(s.remoteMuted);
+                remoteMuteBtn->setIcon(themeOrStandardIcon(
+                    s.remoteMuted ? QStringLiteral("audio-volume-muted") : QStringLiteral("audio-input-microphone"),
+                    s.remoteMuted ? QStyle::SP_MediaVolumeMuted : QStyle::SP_MediaVolume, mainWindow.get()));
+            });
+        }
+        updateLiveAndPlaybackControls();
+
+        if (!Globals::gData.isOnFavorites && !Globals::gData.getTabs().empty())
         {
             if (auto tab = Globals::gData.getTab(s.selectedTab))
             {
@@ -1825,6 +2358,12 @@ namespace Soundux::Objects
                                addOrUpdatePlayingRow(*ps);
                            }
                        });
+        menu.addAction(QObject::tr("Play Locally Only (Preview)"), [this, soundId] {
+            if (auto ps = playSound(soundId, Enums::PlaybackMode::LocalOnly))
+            {
+                addOrUpdatePlayingRow(*ps);
+            }
+        });
         menu.addAction(QIcon::fromTheme(QStringLiteral("starred")),
                        sound.isFavorite ? QObject::tr("Remove from Favorites") : QObject::tr("Add to Favorites"),
                        [this, soundId, fav = sound.isFavorite] {
@@ -1847,6 +2386,34 @@ namespace Soundux::Objects
                 rebuildSounds();
             }
         });
+        menu.addAction(QObject::tr("Trim / Clip Editor..."), [this, sound] { openTrimDialog(sound); });
+        menu.addAction(QObject::tr("Rename..."), [this, sound] {
+            bool ok = false;
+            const QString nextName =
+                QInputDialog::getText(mainWindow.get(), QObject::tr("Rename Sound"), QObject::tr("New file name:"),
+                                      QLineEdit::Normal, QString::fromStdString(sound.name), &ok)
+                    .trimmed();
+            if (ok && !nextName.isEmpty() && nextName.toStdString() != sound.name)
+            {
+                if (renameSound(sound.id, nextName.toStdString()))
+                {
+                    rebuildSounds();
+                    showStatusMessage(QObject::tr("Renamed to \"%1\"").arg(nextName), false);
+                }
+                else
+                {
+                    showStatusMessage(QObject::tr("Failed to rename sound (file may already exist or name is invalid)"),
+                                      true);
+                }
+            }
+        });
+        menu.addAction(themeOrStandardIcon(QStringLiteral("document-open-folder"), QStyle::SP_DirOpenIcon,
+                                           mainWindow.get()),
+                       QObject::tr("Show in Folder"), [sound] {
+                           const std::filesystem::path p(sound.path);
+                           QDesktopServices::openUrl(
+                               QUrl::fromLocalFile(QString::fromStdString(p.parent_path().u8string())));
+                       });
         menu.addSeparator();
         menu.addAction(themeOrStandardIcon(QStringLiteral("edit-delete"), QStyle::SP_TrashIcon, mainWindow.get()),
                        QObject::tr("Delete File..."), [this, sound] {
@@ -1858,11 +2425,22 @@ namespace Soundux::Objects
                            if (QMessageBox::question(mainWindow.get(), QObject::tr("Delete Sound"), question) ==
                                QMessageBox::Yes)
                            {
+                               std::optional<std::uint32_t> owningTabId;
+                               for (const auto &t : Globals::gData.getTabs())
+                               {
+                                   const bool foundInTab = std::any_of(t.sounds.begin(), t.sounds.end(),
+                                                                       [&](const Sound &s) { return s.id == sound.id; });
+                                   if (foundInTab)
+                                   {
+                                       owningTabId = t.id;
+                                       break;
+                                   }
+                               }
                                if (deleteSound(sound.id))
                                {
-                                   if (!Globals::gData.isOnFavorites)
+                                   if (owningTabId)
                                    {
-                                       refreshTabById(Globals::gSettings.selectedTab);
+                                       refreshTabById(*owningTabId);
                                    }
                                    else
                                    {
@@ -1884,7 +2462,7 @@ namespace Soundux::Objects
 
     void QtWindow::addOrUpdatePlayingRow(const PlayingSound &sound)
     {
-        if (!sound.playbackDevice.isDefault)
+        if (sound.isPreview || isGroupedRemoteSound(sound.id))
         {
             return;
         }
@@ -1895,10 +2473,26 @@ namespace Soundux::Objects
             return;
         }
 
+        const auto activePlaying = Globals::gAudio.getPlayingSounds();
+        const bool stillActive = std::any_of(activePlaying.begin(), activePlaying.end(),
+                                             [&](const PlayingSound &p) { return p.id == sound.id; });
+        if (!stillActive)
+        {
+            return;
+        }
+
+        const bool hasPairedRemote = [&] {
+            auto scoped = groupedSounds.scoped();
+            return scoped->find(sound.id) != scoped->end();
+        }();
+        const bool isRemoteOnly = !sound.playbackDevice.isDefault;
+        const bool isLocalOnly = sound.playbackDevice.isDefault && !hasPairedRemote;
+
         PlayingRow row;
         row.soundId = sound.sound.id;
         row.paused = sound.paused.load();
         row.repeat = sound.repeat.load();
+        row.isLocalOnly = isLocalOnly;
         row.container = new QWidget(playingFrame);
 
         auto *h = new QHBoxLayout(row.container);
@@ -1910,9 +2504,18 @@ namespace Soundux::Objects
             row.paused ? QStringLiteral("media-playback-start") : QStringLiteral("media-playback-pause"),
             row.paused ? QStyle::SP_MediaPlay : QStyle::SP_MediaPause, row.container));
 
-        row.nameLabel = new QLabel(QString::fromStdString(sound.sound.name), row.container);
+        QString rowTitle = QString::fromStdString(sound.sound.name);
+        if (isLocalOnly)
+        {
+            rowTitle += QObject::tr(" [Local]");
+        }
+        else if (isRemoteOnly)
+        {
+            rowTitle += QObject::tr(" [Mic Only]");
+        }
+        row.nameLabel = new QLabel(rowTitle, row.container);
         row.nameLabel->setMinimumWidth(140);
-        row.nameLabel->setMaximumWidth(220);
+        row.nameLabel->setMaximumWidth(240);
 
         row.seekSlider = new QSlider(Qt::Horizontal, row.container);
         row.seekSlider->setRange(0, static_cast<int>(std::max<std::uint64_t>(1, sound.lengthInMs)));
@@ -1987,6 +2590,7 @@ namespace Soundux::Objects
         playingRows.emplace(playingId, row);
         playingFrame->setVisible(true);
         updateStopAllButton();
+        updateLiveAndPlaybackControls();
         updateSoundPlayingIndicators();
     }
 
@@ -2018,6 +2622,7 @@ namespace Soundux::Objects
         const bool oldRep = row.repeatBtn->blockSignals(true);
         row.repeatBtn->setChecked(row.repeat);
         row.repeatBtn->blockSignals(oldRep);
+        updateLiveAndPlaybackControls();
     }
 
     void QtWindow::removePlayingRow(std::uint32_t playingId)
@@ -2035,6 +2640,7 @@ namespace Soundux::Objects
         playingRows.erase(it);
         playingFrame->setVisible(!playingRows.empty());
         updateStopAllButton();
+        updateLiveAndPlaybackControls();
         updateSoundPlayingIndicators();
     }
 
@@ -2051,6 +2657,7 @@ namespace Soundux::Objects
         playingRows.clear();
         playingFrame->setVisible(false);
         updateStopAllButton();
+        updateLiveAndPlaybackControls();
         updateSoundPlayingIndicators();
     }
 
@@ -2060,9 +2667,102 @@ namespace Soundux::Objects
         {
             stopAllBtn->setEnabled(!playingRows.empty());
         }
+        if (pauseAllBtn)
+        {
+            pauseAllBtn->setEnabled(!playingRows.empty());
+        }
+    }
+
+    void QtWindow::updateLiveAndPlaybackControls()
+    {
+        bool anyUnpaused = false;
+        bool anyRemoteLive = false;
+        bool allPaused = !playingRows.empty();
+
+        for (const auto &[id, row] : playingRows)
+        {
+            if (!row.paused)
+            {
+                anyUnpaused = true;
+                allPaused = false;
+                if (!row.isLocalOnly)
+                {
+                    anyRemoteLive = true;
+                }
+            }
+        }
+
+        if (pauseAllBtn && mainWindow)
+        {
+            pauseAllBtn->setEnabled(!playingRows.empty());
+            pauseAllBtn->setText(allPaused ? QObject::tr("Resume") : QObject::tr("Pause"));
+            pauseAllBtn->setIcon(themeOrStandardIcon(
+                allPaused ? QStringLiteral("media-playback-start") : QStringLiteral("media-playback-pause"),
+                allPaused ? QStyle::SP_MediaPlay : QStyle::SP_MediaPause, mainWindow.get()));
+        }
+
+        if (liveStatusLabel)
+        {
+            if (playingRows.empty())
+            {
+                liveStatusLabel->setText(QObject::tr("Idle"));
+                liveStatusLabel->setStyleSheet(QString());
+            }
+            else if (anyRemoteLive)
+            {
+                liveStatusLabel->setText(QObject::tr("● Live"));
+                liveStatusLabel->setStyleSheet(QStringLiteral("color: #2e8b57; font-weight: bold;"));
+            }
+            else if (anyUnpaused)
+            {
+                liveStatusLabel->setText(QObject::tr("● Local"));
+                liveStatusLabel->setStyleSheet(QStringLiteral("font-weight: bold;"));
+            }
+            else
+            {
+                liveStatusLabel->setText(QObject::tr("❚❚ Paused"));
+                liveStatusLabel->setStyleSheet(QString());
+            }
+        }
     }
 
     // ---- Public helpers for dialogs ----
+
+    void QtWindow::openTrimDialog(const Sound &sound)
+    {
+        TrimDialog dlg(this, sound, mainWindow.get());
+        if (dlg.exec() == QDialog::Accepted)
+        {
+            setSoundTrim(sound.id, dlg.selectedStartMs(), dlg.selectedEndMs());
+            rebuildSounds();
+            showStatusMessage(QObject::tr("Saved trim markers for \"%1\"").arg(QString::fromStdString(sound.name)),
+                              false);
+        }
+    }
+
+    void QtWindow::openHotkeyOverview()
+    {
+        if (!hotkeyOverviewDialog)
+        {
+            hotkeyOverviewDialog = new HotkeyOverviewDialog(this, mainWindow.get());
+        }
+        hotkeyOverviewDialog->refresh();
+        hotkeyOverviewDialog->show();
+        hotkeyOverviewDialog->raise();
+        hotkeyOverviewDialog->activateWindow();
+    }
+
+    void QtWindow::openRecorderDialog()
+    {
+        if (!recorderDialog)
+        {
+            recorderDialog = new RecorderDialog(this, mainWindow.get());
+        }
+        recorderDialog->refresh();
+        recorderDialog->show();
+        recorderDialog->raise();
+        recorderDialog->activateWindow();
+    }
 
     void QtWindow::showStatusMessage(const QString &message, bool isError)
     {
@@ -2074,6 +2774,10 @@ namespace Soundux::Objects
 
     void QtWindow::applySettingsFromUi(const Settings &next)
     {
+        if (next.useAsDefaultDevice || !next.outputs.empty())
+        {
+            userDeselectedAllOutputs = false;
+        }
         const auto oldTheme = Globals::gSettings.theme;
         const auto oldViewMode = Globals::gSettings.viewMode;
         changeSettings(next);
@@ -2085,6 +2789,10 @@ namespace Soundux::Objects
         if (Globals::gSettings.viewMode != oldViewMode)
         {
             rebuildSounds();
+        }
+        if (settingsDialog && settingsDialog->isVisible())
+        {
+            settingsDialog->refreshValues();
         }
         refreshAudioApps(true);
     }
@@ -2150,9 +2858,33 @@ namespace Soundux::Objects
         {
             app->exec();
         }
-        shuttingDown = true;
+        {
+            std::lock_guard<std::mutex> lock(appMutex);
+            shuttingDown = true;
+            if (aliveToken)
+            {
+                aliveToken->store(false);
+            }
+        }
         stopAudioRefresh();
+        if (tabWatchDebounce)
+        {
+            tabWatchDebounce->stop();
+            delete tabWatchDebounce;
+            tabWatchDebounce = nullptr;
+        }
+        if (tabFolderWatcher)
+        {
+            delete tabFolderWatcher;
+            tabFolderWatcher = nullptr;
+        }
         Globals::gHotKeys.stop();
+        if (instanceNotifier)
+        {
+            instanceNotifier->setEnabled(false);
+            delete instanceNotifier;
+            instanceNotifier = nullptr;
+        }
         if (unixSignalNotifier)
         {
             unixSignalNotifier->setEnabled(false);
@@ -2166,7 +2898,10 @@ namespace Soundux::Objects
         }
         appKeyFilter = nullptr;
         mainWindow.reset();
-        app.reset();
+        {
+            std::lock_guard<std::mutex> lock(appMutex);
+            app.reset();
+        }
         Fancy::fancy.logTime().message() << "UI exited" << std::endl;
     }
 
@@ -2174,7 +2909,22 @@ namespace Soundux::Objects
     {
         const auto oldAutoRefresh = Globals::gSettings.autoRefreshAudioDevices;
         const auto oldBackend = Globals::gSettings.audioBackend;
+        if (newSettings.audioBackend != oldBackend)
+        {
+            stopAudioRefresh();
+        }
         auto rtn = Window::changeSettings(newSettings);
+        if (rtn.audioBackend != oldBackend && switchOnConnectBanner)
+        {
+            if (auto pulseBackend = std::dynamic_pointer_cast<PulseAudio>(Globals::gAudioBackend))
+            {
+                switchOnConnectBanner->setVisible(pulseBackend->switchOnConnectPresent());
+            }
+            else
+            {
+                switchOnConnectBanner->setVisible(false);
+            }
+        }
         if (rtn.autoRefreshAudioDevices != oldAutoRefresh || rtn.audioBackend != oldBackend)
         {
             setupAudioRefresh();
@@ -2222,26 +2972,34 @@ namespace Soundux::Objects
 
     void QtWindow::onSoundFinished(const PlayingSound &sound)
     {
-        Window::onSoundFinished(sound);
-        const auto id = sound.id;
-        const bool isDefault = sound.playbackDevice.isDefault;
-        invokeOnMainThread([this, id, isDefault] {
-            if (isDefault)
-            {
-                removePlayingRow(id);
-            }
+        PlayingSound copy(sound);
+        invokeOnMainThread([this, copy = std::move(copy)] {
+            Window::onSoundFinished(copy);
+            removePlayingRow(copy.id);
         });
     }
 
     void QtWindow::onAllSoundsFinished()
     {
-        Window::onAllSoundsFinished();
-        invokeOnMainThread([this] { clearPlayingRows(); });
+        invokeOnMainThread([this] {
+            Window::onAllSoundsFinished();
+            clearPlayingRows();
+        });
+    }
+
+    void QtWindow::schedulePlaySound(std::uint32_t soundId)
+    {
+        invokeOnMainThread([this, soundId] {
+            if (auto ps = playSound(soundId))
+            {
+                addOrUpdatePlayingRow(*ps);
+            }
+        });
     }
 
     void QtWindow::onSoundProgressed(const PlayingSound &sound)
     {
-        if (!sound.playbackDevice.isDefault)
+        if (isGroupedRemoteSound(sound.id))
         {
             return;
         }

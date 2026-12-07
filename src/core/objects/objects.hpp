@@ -1,5 +1,6 @@
 #pragma once
 #include <core/enums/enums.hpp>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
@@ -22,6 +23,10 @@ namespace Soundux
 
             std::optional<int> localVolume;
             std::optional<int> remoteVolume;
+
+            std::optional<std::uint64_t> startMs;
+            std::optional<std::uint64_t> endMs;
+            std::optional<float> loudnessDb;
         };
 
         struct Tab

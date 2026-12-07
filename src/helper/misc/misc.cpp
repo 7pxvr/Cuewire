@@ -1,17 +1,14 @@
 #include "misc.hpp"
+#include <QProcess>
+#include <QStringList>
 #include <chrono>
 #include <exception>
 #include <fancy.hpp>
 #include <filesystem>
 #include <fstream>
 #include <optional>
-
-#pragma push_macro("UNICOCDE")
-#undef UNICODE
-#include <process.hpp>
-#pragma pop_macro("UNICOCDE")
-
 #include <regex>
+#include <sstream>
 #include <system_error>
 
 #if defined(_WIN32)
@@ -22,27 +19,54 @@
 
 namespace Soundux
 {
-    bool Helpers::run(const std::string &command)
+    namespace
     {
-        TinyProcessLib::Process process(command);
-        return process.get_exit_status() == 0;
+        bool runProcess(const std::string &program, const std::vector<std::string> &args,
+                        std::string *stdOut = nullptr)
+        {
+            QProcess process;
+            QStringList qArgs;
+            qArgs.reserve(static_cast<qsizetype>(args.size()));
+            for (const auto &arg : args)
+            {
+                qArgs.append(QString::fromStdString(arg));
+            }
+
+            process.start(QString::fromStdString(program), qArgs);
+            if (!process.waitForStarted(5000))
+            {
+                return false;
+            }
+            if (!process.waitForFinished(-1))
+            {
+                return false;
+            }
+
+            if (stdOut)
+            {
+                *stdOut = process.readAllStandardOutput().toStdString();
+            }
+            return process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0;
+        }
+    } // namespace
+
+    bool Helpers::run(const std::string &program, const std::vector<std::string> &args)
+    {
+        return runProcess(program, args);
     }
-    std::pair<std::string, bool> Helpers::getResultCompact(const std::string &command)
+    std::pair<std::string, bool> Helpers::getResultCompact(const std::string &program,
+                                                           const std::vector<std::string> &args)
     {
         std::string result;
-
-        TinyProcessLib::Process process(
-            command, "", [&](const char *data, std::size_t dataLen) { result += std::string(data, dataLen); });
-
-        return std::make_pair(result, process.get_exit_status() == 0);
+        const bool ok = runProcess(program, args, &result);
+        return std::make_pair(result, ok);
     }
-    std::pair<std::vector<std::string>, bool> Helpers::getResult(const std::string &command)
+    std::pair<std::vector<std::string>, bool> Helpers::getResult(const std::string &program,
+                                                                 const std::vector<std::string> &args)
     {
-        std::stringstream result{};
-
-        TinyProcessLib::Process process(
-            command, "", [&](const char *data, std::size_t dataLen) { result << std::string(data, dataLen); });
-        auto success = process.get_exit_status() == 0;
+        std::string output;
+        const bool success = runProcess(program, args, &output);
+        std::stringstream result(output);
 
         std::vector<std::string> rtn;
         for (std::string line; std::getline(result, line, '\n');)
@@ -93,29 +117,71 @@ namespace Soundux
             return true;
         }
 #if defined(__linux__)
-        std::string home = std::getenv("HOME"); // NOLINT
-        if (std::filesystem::exists(home + "/.local/share/Trash/") &&
-            std::filesystem::exists(home + "/.local/share/Trash/files") &&
-            std::filesystem::exists(home + "/.local/share/Trash/info"))
+        const auto *homeEnv = std::getenv("HOME"); // NOLINT
+        if (!homeEnv || *homeEnv == '\0')
         {
-            auto trashFolder = std::filesystem::canonical(home + "/.local/share/Trash");
+            Fancy::fancy.logTime().warning() << "HOME environment variable is not set!" << std::endl;
+            return false;
+        }
+        std::error_code ec;
+        const std::filesystem::path homePath(homeEnv);
+        const auto trashRoot = homePath / ".local" / "share" / "Trash";
+        if (std::filesystem::exists(trashRoot, ec) && std::filesystem::exists(trashRoot / "files", ec) &&
+            std::filesystem::exists(trashRoot / "info", ec))
+        {
+            auto trashFolder = std::filesystem::weakly_canonical(trashRoot, ec);
+            if (ec)
+            {
+                trashFolder = trashRoot;
+            }
 
-            auto filePath = std::filesystem::canonical(path);
+            std::filesystem::path filePath(path);
+            if (filePath.is_relative())
+            {
+                filePath = std::filesystem::absolute(filePath, ec);
+            }
+            const auto status = std::filesystem::symlink_status(filePath, ec);
+            if (ec || status.type() == std::filesystem::file_type::not_found ||
+                status.type() == std::filesystem::file_type::none)
+            {
+                Fancy::fancy.logTime().failure() << "File to delete does not exist: " << path << std::endl;
+                return false;
+            }
+
             auto trashFileName = filePath.filename().u8string() +
                                  std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+            const auto destFile = trashFolder / "files" / trashFileName;
 
-            std::error_code ec;
-            std::filesystem::rename(filePath, trashFolder / "files" / trashFileName, ec);
+            std::filesystem::rename(filePath, destFile, ec);
+            if (ec == std::errc::cross_device_link)
+            {
+                ec.clear();
+                std::filesystem::copy_file(filePath, destFile, ec);
+                if (!ec)
+                {
+                    std::filesystem::remove(filePath, ec);
+                    if (ec)
+                    {
+                        std::error_code cleanupEc;
+                        std::filesystem::remove(destFile, cleanupEc);
+                    }
+                }
+            }
 
             if (ec)
             {
-                Fancy::fancy.logTime().failure() << "Failed to move file to trash" << std::endl;
+                Fancy::fancy.logTime().failure()
+                    << "Failed to move file to trash: " << ec.message() << std::endl;
                 return false;
             }
             try
             {
-                auto time_t = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
-                auto tm = *std::gmtime(&time_t); // NOLINT
+                auto now = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+                std::tm tm{};
+                if (localtime_r(&now, &tm) == nullptr)
+                {
+                    return false;
+                }
 
                 std::stringstream ss;
                 ss << std::put_time(&tm, "%Y-%m-%dT%H:%M:%S");
@@ -138,7 +204,13 @@ namespace Soundux
         Fancy::fancy.logTime().warning() << "Trash folder not found!" << std::endl;
         return false;
 #else
-        auto filePath = std::filesystem::canonical(widen(path));
+        std::error_code ec;
+        auto filePath = std::filesystem::weakly_canonical(widen(path), ec);
+        if (ec)
+        {
+            Fancy::fancy.logTime().failure() << "Failed to resolve file for trash: " << ec.message() << std::endl;
+            return false;
+        }
 
         SHFILEOPSTRUCTW operation{};
         operation.pTo = nullptr;
