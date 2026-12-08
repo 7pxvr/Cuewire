@@ -18,6 +18,189 @@
 
 namespace Soundux::Objects
 {
+    static std::string toLowerAscii(std::string value)
+    {
+        for (char &c : value)
+        {
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        }
+        return value;
+    }
+
+    static bool endsWith(const std::string &value, const std::string &suffix)
+    {
+        return value.size() >= suffix.size() &&
+               value.compare(value.size() - suffix.size(), suffix.size(), suffix) == 0;
+    }
+
+    static bool isInternalAppName(const std::string &value)
+    {
+        if (value.empty())
+        {
+            return false;
+        }
+        const std::string lower = toLowerAscii(value);
+        return lower.find("soundux") != std::string::npos || lower.find("cuewire") != std::string::npos;
+    }
+
+    static bool isInternalAppCstr(const char *value)
+    {
+        return value && isInternalAppName(std::string(value));
+    }
+
+    static Side detectPortSide(const spa_dict *props)
+    {
+        if (!props)
+        {
+            return Side::UNDEFINED;
+        }
+
+        if (const auto *channel = spa_dict_lookup(props, "audio.channel"); channel && *channel != '\0')
+        {
+            const std::string ch = toLowerAscii(channel);
+            if (ch == "fl" || ch == "front_left" || ch == "aux0")
+            {
+                return Side::LEFT;
+            }
+            if (ch == "fr" || ch == "front_right" || ch == "aux1")
+            {
+                return Side::RIGHT;
+            }
+            if (ch == "mono" || ch == "fc")
+            {
+                return Side::MONO;
+            }
+            return Side::UNDEFINED;
+        }
+
+        if (const auto *rawPortName = spa_dict_lookup(props, "port.name"); rawPortName && *rawPortName != '\0')
+        {
+            const std::string portName = toLowerAscii(rawPortName);
+            if (endsWith(portName, "_fl") || endsWith(portName, "_aux0") || endsWith(portName, "_1"))
+            {
+                return Side::LEFT;
+            }
+            if (endsWith(portName, "_fr") || endsWith(portName, "_aux1") || endsWith(portName, "_2"))
+            {
+                return Side::RIGHT;
+            }
+            if (endsWith(portName, "_mono") || endsWith(portName, "mono"))
+            {
+                return Side::MONO;
+            }
+            if (endsWith(portName, "rl") || endsWith(portName, "sl") || endsWith(portName, "rr") ||
+                endsWith(portName, "sr"))
+            {
+                return Side::UNDEFINED;
+            }
+            if (portName.back() == '1' || portName.back() == 'l')
+            {
+                return Side::LEFT;
+            }
+            if (portName.back() == '2' || portName.back() == 'r')
+            {
+                return Side::RIGHT;
+            }
+        }
+
+        return Side::UNDEFINED;
+    }
+
+    static void populateNodeProps(Node &self, const spa_dict *props)
+    {
+        if (!props)
+        {
+            return;
+        }
+
+        if (const auto *rawName = spa_dict_lookup(props, PW_KEY_NODE_NAME); rawName && *rawName != '\0')
+        {
+            self.rawName = rawName;
+        }
+        if (const auto *pid = spa_dict_lookup(props, "application.process.id"); pid)
+        {
+            try
+            {
+                self.pid = std::stol(pid);
+            }
+            catch (const std::exception &)
+            {
+            }
+        }
+        if (spa_dict_lookup(props, "stream.monitor"))
+        {
+            self.isMonitor = true;
+        }
+        if (const auto *mediaClass = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS); mediaClass)
+        {
+            self.mediaClass = mediaClass;
+        }
+        if (const auto *appName = spa_dict_lookup(props, "application.name"); appName)
+        {
+            self.name = appName;
+        }
+        if (const auto *binary = spa_dict_lookup(props, "application.process.binary"); binary)
+        {
+            self.applicationBinary = binary;
+        }
+        if (const auto *mediaName = spa_dict_lookup(props, "media.name"); mediaName)
+        {
+            self.mediaName = mediaName;
+        }
+
+        for (const auto *property :
+             {"application.id", "application.desktop", "application.icon_name", "flatpak.app.id"})
+        {
+            if (const auto *identifier = spa_dict_lookup(props, property); identifier)
+            {
+                if (std::find(self.applicationIdentifiers.begin(), self.applicationIdentifiers.end(), identifier) ==
+                    self.applicationIdentifiers.end())
+                {
+                    self.applicationIdentifiers.emplace_back(identifier);
+                }
+            }
+        }
+    }
+
+    static void populatePortProps(Port &self, const spa_dict *props)
+    {
+        if (!props)
+        {
+            return;
+        }
+
+        if (const auto *dirStr = spa_dict_lookup(props, PW_KEY_PORT_DIRECTION); dirStr)
+        {
+            if (strcmp(dirStr, "in") == 0)
+            {
+                self.direction = SPA_DIRECTION_INPUT;
+            }
+            else if (strcmp(dirStr, "out") == 0)
+            {
+                self.direction = SPA_DIRECTION_OUTPUT;
+            }
+        }
+        if (const auto *nodeId = spa_dict_lookup(props, "node.id"); nodeId)
+        {
+            try
+            {
+                self.parentNode = std::stol(nodeId);
+            }
+            catch (const std::exception &)
+            {
+            }
+        }
+        const Side detected = detectPortSide(props);
+        if (detected != Side::UNDEFINED)
+        {
+            self.side = detected;
+        }
+        if (const auto *portAlias = spa_dict_lookup(props, "port.alias"); portAlias)
+        {
+            self.portAlias = std::string(portAlias);
+        }
+    }
+
     static bool isRecordingStream(const Node &node)
     {
         return node.mediaClass == "Stream/Input/Audio";
@@ -28,18 +211,10 @@ namespace Soundux::Objects
         return node.mediaClass == "Stream/Output/Audio";
     }
 
-    static std::vector<Port> nodePorts(const std::map<std::uint32_t, Node> &nodes,
+    static std::vector<Port> nodePorts([[maybe_unused]] const std::map<std::uint32_t, Node> &nodes,
                                        const std::map<std::uint32_t, Port> &ports, std::uint32_t nodeId)
     {
         std::vector<Port> result;
-        if (auto node = nodes.find(nodeId); node != nodes.end())
-        {
-            for (const auto &[portId, port] : node->second.ports)
-            {
-                result.emplace_back(port);
-            }
-        }
-
         for (const auto &[portId, port] : ports)
         {
             if (port.parentNode == nodeId)
@@ -146,97 +321,19 @@ namespace Soundux::Objects
     {
         if (info && info->props && (~nodes).find(info->id) != (~nodes).end())
         {
-            auto &self = (~nodes).at(info->id);
-
-            if (const auto *pid = spa_dict_lookup(info->props, "application.process.id"); pid)
-            {
-                try
-                {
-                    self.pid = std::stol(pid);
-                }
-                catch (const std::exception &)
-                {
-                }
-            }
-            if (const auto *monitor = spa_dict_lookup(info->props, "stream.monitor"); monitor)
-            {
-                self.isMonitor = true;
-            }
-            if (const auto *mediaClass = spa_dict_lookup(info->props, PW_KEY_MEDIA_CLASS); mediaClass)
-            {
-                self.mediaClass = mediaClass;
-            }
-
-            //* Yes this is swapped. (For compatibility reasons)
-            if (const auto *appName = spa_dict_lookup(info->props, "application.name"); appName)
-            {
-                self.name = appName;
-            }
-            if (const auto *binary = spa_dict_lookup(info->props, "application.process.binary"); binary)
-            {
-                self.applicationBinary = binary;
-            }
-            if (const auto *mediaName = spa_dict_lookup(info->props, "media.name"); mediaName)
-            {
-                self.mediaName = mediaName;
-            }
-
-            for (const auto *property :
-                 {"application.id", "application.desktop", "application.icon_name", "flatpak.app.id"})
-            {
-                if (const auto *identifier = spa_dict_lookup(info->props, property); identifier)
-                {
-                    if (std::find(self.applicationIdentifiers.begin(), self.applicationIdentifiers.end(), identifier) ==
-                        self.applicationIdentifiers.end())
-                    {
-                        self.applicationIdentifiers.emplace_back(identifier);
-                    }
-                }
-            }
+            populateNodeProps((~nodes).at(info->id), info->props);
+            graphChanged = true;
         }
     }
 
     void PipeWire::onPortInfo(const pw_port_info *info)
     {
-        if (info && info->props && (~ports).find(info->id) != (~ports).end())
+        if (info && (~ports).find(info->id) != (~ports).end())
         {
             auto &self = (~ports).at(info->id);
             self.direction = info->direction;
-
-            if (const auto *nodeId = spa_dict_lookup(info->props, "node.id"); nodeId)
-            {
-                try
-                {
-                    self.parentNode = std::stol(nodeId);
-                }
-                catch (const std::exception &)
-                {
-                }
-            }
-            if (const auto *rawPortName = spa_dict_lookup(info->props, "port.name"); rawPortName)
-            {
-                auto portName = std::string(rawPortName);
-
-                if (!portName.empty())
-                {
-                    if (portName.back() == '1' || portName.back() == 'L')
-                    {
-                        self.side = Side::LEFT;
-                    }
-                    else if (portName.back() == '2' || portName.back() == 'R')
-                    {
-                        self.side = Side::RIGHT;
-                    }
-                    else if (portName.size() >= 4 && portName.find("MONO", portName.size() - 4) != std::string::npos)
-                    {
-                        self.side = Side::MONO;
-                    }
-                }
-            }
-            if (const auto *portAlias = spa_dict_lookup(info->props, "port.alias"); portAlias)
-            {
-                self.portAlias = std::string(portAlias);
-            }
+            populatePortProps(self, info->props);
+            graphChanged = true;
         }
     }
 
@@ -261,151 +358,116 @@ namespace Soundux::Objects
                                  [[maybe_unused]] std::uint32_t version, const spa_dict *props)
     {
         auto *thiz = reinterpret_cast<PipeWire *>(data);
-        if (thiz && props)
+        if (!thiz || !props || !thiz->registry)
         {
-            if (strcmp(type, PW_TYPE_INTERFACE_Core) == 0)
-            {
-                spa_hook listener{};
-                pw_core_events events = {};
+            return;
+        }
 
-                events.info = [](void *data, const pw_core_info *info) {
-                    auto *thiz = reinterpret_cast<PipeWire *>(data);
-                    if (thiz)
+        if (strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0)
+        {
+            const auto *metadataName = spa_dict_lookup(props, "metadata.name");
+            if (!thiz->metadata && metadataName && strcmp(metadataName, "default") == 0)
+            {
+                thiz->metadataEvents = {};
+                thiz->metadataEvents.version = PW_VERSION_METADATA_EVENTS;
+                thiz->metadataEvents.property = [](void *userdata, [[maybe_unused]] std::uint32_t id,
+                                                   const char *key, [[maybe_unused]] const char *type,
+                                                   const char *value) -> int {
+                    auto *thiz = reinterpret_cast<PipeWire *>(userdata);
+                    if (thiz && key && value && strcmp(key, "default.audio.source") == 0)
                     {
-                        thiz->onCoreInfo(info);
-                    }
-                };
-                events.version = PW_VERSION_CORE_EVENTS;
-                auto *boundCore = reinterpret_cast<pw_core *>(
-                    pw_registry_bind(thiz->registry, id, type, PW_VERSION_CORE, sizeof(PipeWire)));
-
-                if (boundCore)
-                {
-                    pw_core_add_listener(boundCore, &listener, &events, thiz); // NOLINT
-                    thiz->sync();
-                    spa_hook_remove(&listener);
-                    PipeWireApi::proxy_destroy(reinterpret_cast<pw_proxy *>(boundCore));
-                }
-            }
-            if (strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0)
-            {
-                const auto *metadataName = spa_dict_lookup(props, "metadata.name");
-                if (!thiz->metadata && metadataName && strcmp(metadataName, "default") == 0)
-                {
-                    thiz->metadataEvents = {};
-                    thiz->metadataEvents.version = PW_VERSION_METADATA_EVENTS;
-                    thiz->metadataEvents.property = [](void *userdata, [[maybe_unused]] std::uint32_t id,
-                                                       const char *key, [[maybe_unused]] const char *type,
-                                                       const char *value) -> int {
-                        auto *thiz = reinterpret_cast<PipeWire *>(userdata);
-                        if (thiz && key && value)
+                        auto parsedValue = nlohmann::json::parse(value, nullptr, false);
+                        if (!parsedValue.is_discarded() && parsedValue.contains("name") &&
+                            parsedValue["name"].is_string())
                         {
-                            if (strcmp(key, "default.audio.source") == 0)
+                            auto name = parsedValue["name"].get<std::string>();
+                            if (name != "soundux_sink.monitor")
                             {
-                                auto parsedValue = nlohmann::json::parse(value, nullptr, false);
-                                if (!parsedValue.is_discarded() && parsedValue.contains("name") &&
-                                    parsedValue["name"].is_string())
-                                {
-                                    auto name = parsedValue["name"].get<std::string>();
-
-                                    thiz->defaultMicrophone = name;
-                                    Fancy::fancy.logTime().message() << "Found default device: " << name << std::endl;
-                                }
+                                thiz->defaultMicrophone = name;
+                                Fancy::fancy.logTime().message() << "Found default device: " << name << std::endl;
                             }
                         }
-                        return 0;
-                    };
-
-                    thiz->metadata = reinterpret_cast<pw_metadata *>(
-                        pw_registry_bind(thiz->registry, id, type, PW_VERSION_METADATA, sizeof(PipeWire)));
-
-                    if (thiz->metadata)
-                    {
-                        thiz->metadataGlobalId = id;
-                        pw_metadata_add_listener(thiz->metadata, &thiz->metadataListener, &thiz->metadataEvents,
-                                                 thiz); // NOLINT
-                        thiz->sync();
                     }
+                    return 0;
+                };
+
+                thiz->metadata = reinterpret_cast<pw_metadata *>(
+                    pw_registry_bind(thiz->registry, id, type, PW_VERSION_METADATA, 0));
+
+                if (thiz->metadata)
+                {
+                    thiz->metadataGlobalId = id;
+                    pw_metadata_add_listener(thiz->metadata, &thiz->metadataListener, &thiz->metadataEvents,
+                                             thiz); // NOLINT
                 }
             }
-            if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0)
+        }
+        else if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0)
+        {
+            const auto *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
+            const auto *appNameProp = spa_dict_lookup(props, PW_KEY_APP_NAME);
+            const auto *appBinProp = spa_dict_lookup(props, PW_KEY_APP_PROCESS_BINARY);
+            if (isInternalAppCstr(name) || isInternalAppCstr(appNameProp) || isInternalAppCstr(appBinProp))
             {
-                const auto *name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
-                if (name && strstr(name, "soundux"))
-                {
-                    return;
-                }
-
-                Node node;
-                node.id = id;
-                node.rawName = name ? name : "";
-
-                spa_hook listener{};
-                pw_node_events events = {};
-
-                events.info = [](void *data, const pw_node_info *info) {
-                    auto *thiz = reinterpret_cast<PipeWire *>(data);
-                    if (thiz)
-                    {
-                        thiz->onNodeInfo(info);
-                    }
-                };
-                events.version = PW_VERSION_NODE_EVENTS;
-                auto *boundNode = reinterpret_cast<pw_node *>(
-                    pw_registry_bind(thiz->registry, id, type, PW_VERSION_NODE, sizeof(PipeWire)));
-
-                if (boundNode)
-                {
-                    thiz->nodes->emplace(id, node);
-                    pw_node_add_listener(boundNode, &listener, &events, thiz); // NOLINT
-                    thiz->sync();
-                    spa_hook_remove(&listener);
-                    PipeWireApi::proxy_destroy(reinterpret_cast<pw_proxy *>(boundNode));
-                    thiz->graphChanged = true;
-                }
+                return;
             }
-            if (strcmp(type, PW_TYPE_INTERFACE_Port) == 0)
-            {
-                Port port;
-                port.id = id;
 
-                spa_hook listener{};
-                pw_port_events events = {};
+            Node node;
+            node.id = id;
+            populateNodeProps(node, props);
+            thiz->nodes->insert_or_assign(id, std::move(node));
+            thiz->graphChanged = true;
 
-                events.info = [](void *data, const pw_port_info *info) {
-                    auto *thiz = reinterpret_cast<PipeWire *>(data);
-                    if (thiz)
+            static pw_node_events nodeEvents = [] {
+                pw_node_events ev = {};
+                ev.version = PW_VERSION_NODE_EVENTS;
+                ev.info = [](void *userdata, const pw_node_info *info) {
+                    if (auto *self = reinterpret_cast<PipeWire *>(userdata))
                     {
-                        thiz->onPortInfo(info);
+                        self->onNodeInfo(info);
                     }
                 };
-                events.version = PW_VERSION_PORT_EVENTS;
+                return ev;
+            }();
 
-                auto *boundPort = reinterpret_cast<pw_port *>(
-                    pw_registry_bind(thiz->registry, id, type, PW_VERSION_PORT, sizeof(PipeWire)));
+            auto *boundNode = reinterpret_cast<pw_proxy *>(pw_registry_bind(thiz->registry, id, type, PW_VERSION_NODE, 0));
+            if (boundNode)
+            {
+                auto bg = std::make_unique<BoundGlobal>();
+                bg->proxy = boundNode;
+                pw_node_add_listener(reinterpret_cast<pw_node *>(boundNode), &bg->listener, &nodeEvents,
+                                     thiz); // NOLINT
+                thiz->boundGlobals.insert_or_assign(id, std::move(bg));
+            }
+        }
+        else if (strcmp(type, PW_TYPE_INTERFACE_Port) == 0)
+        {
+            Port port;
+            port.id = id;
+            populatePortProps(port, props);
+            thiz->ports->insert_or_assign(id, std::move(port));
+            thiz->graphChanged = true;
 
-                if (boundPort)
-                {
-                    thiz->ports->emplace(id, port);
-                    pw_port_add_listener(boundPort, &listener, &events, thiz); // NOLINT
-                    thiz->sync();
-                    spa_hook_remove(&listener);
-                    PipeWireApi::proxy_destroy(reinterpret_cast<pw_proxy *>(boundPort));
-
-                    auto scopedNodes = thiz->nodes.scoped();
-                    auto scopedPorts = thiz->ports.scoped();
-                    if (scopedPorts->find(id) != scopedPorts->end())
+            static pw_port_events portEvents = [] {
+                pw_port_events ev = {};
+                ev.version = PW_VERSION_PORT_EVENTS;
+                ev.info = [](void *userdata, const pw_port_info *info) {
+                    if (auto *self = reinterpret_cast<PipeWire *>(userdata))
                     {
-                        auto &port = scopedPorts->at(id);
-                        if (port.parentNode > 0 && scopedNodes->find(port.parentNode) != scopedNodes->end())
-                        {
-                            auto &node = scopedNodes->at(port.parentNode);
-                            node.ports.emplace(id, port);
-                            scopedPorts->erase(id);
-                        }
+                        self->onPortInfo(info);
                     }
-                    thiz->graphChanged = true;
-                }
+                };
+                return ev;
+            }();
+
+            auto *boundPort = reinterpret_cast<pw_proxy *>(pw_registry_bind(thiz->registry, id, type, PW_VERSION_PORT, 0));
+            if (boundPort)
+            {
+                auto bg = std::make_unique<BoundGlobal>();
+                bg->proxy = boundPort;
+                pw_port_add_listener(reinterpret_cast<pw_port *>(boundPort), &bg->listener, &portEvents,
+                                     thiz); // NOLINT
+                thiz->boundGlobals.insert_or_assign(id, std::move(bg));
             }
         }
     }
@@ -413,37 +475,72 @@ namespace Soundux::Objects
     void PipeWire::onGlobalRemoved(void *data, std::uint32_t id)
     {
         auto *thiz = reinterpret_cast<PipeWire *>(data);
-        if (thiz)
+        if (!thiz)
         {
-            if (thiz->metadata && id == thiz->metadataGlobalId)
-            {
-                spa_hook_remove(&thiz->metadataListener);
-                PipeWireApi::proxy_destroy(reinterpret_cast<pw_proxy *>(thiz->metadata));
-                thiz->metadata = nullptr;
-                thiz->metadataGlobalId = 0;
-            }
-            auto scopedNodes = thiz->nodes.scoped();
-            if (scopedNodes->find(id) != scopedNodes->end())
-            {
-                scopedNodes->erase(id);
-                thiz->graphChanged = true;
-            }
+            return;
+        }
 
-            auto scopedPorts = thiz->ports.scoped();
-            if (scopedPorts->find(id) != scopedPorts->end())
+        if (auto bgIt = thiz->boundGlobals.find(id); bgIt != thiz->boundGlobals.end())
+        {
+            if (bgIt->second)
             {
-                scopedPorts->erase(id);
-                thiz->graphChanged = true;
-            }
-
-            for (auto &[nodeId, node] : *scopedNodes)
-            {
-                if (node.ports.erase(id) > 0)
+                spa_hook_remove(&bgIt->second->listener);
+                if (bgIt->second->proxy)
                 {
-                    thiz->graphChanged = true;
-                    break;
+                    PipeWireApi::proxy_destroy(bgIt->second->proxy);
                 }
             }
+            thiz->boundGlobals.erase(bgIt);
+        }
+
+        if (thiz->metadata && id == thiz->metadataGlobalId)
+        {
+            spa_hook_remove(&thiz->metadataListener);
+            PipeWireApi::proxy_destroy(reinterpret_cast<pw_proxy *>(thiz->metadata));
+            thiz->metadata = nullptr;
+            thiz->metadataGlobalId = 0;
+        }
+
+        if (auto lpIt = thiz->linkProxies.find(id); lpIt != thiz->linkProxies.end())
+        {
+            if (lpIt->second)
+            {
+                PipeWireApi::proxy_destroy(lpIt->second);
+            }
+            thiz->linkProxies.erase(lpIt);
+
+            auto pruneByLinkId = [id](auto &linkMap) {
+                for (auto it = linkMap.begin(); it != linkMap.end();)
+                {
+                    if (it->second == id)
+                    {
+                        it = linkMap.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+            };
+            for (auto &[app, links] : thiz->soundInputLinks)
+            {
+                pruneByLinkId(links);
+            }
+            for (auto &[app, entry] : thiz->passthroughEntries)
+            {
+                pruneByLinkId(entry.links);
+            }
+            pruneByLinkId(thiz->appCapture.links);
+            thiz->graphChanged = true;
+        }
+
+        if (thiz->nodes->erase(id) > 0)
+        {
+            thiz->graphChanged = true;
+        }
+        if (thiz->ports->erase(id) > 0)
+        {
+            thiz->graphChanged = true;
         }
     }
 
@@ -454,6 +551,7 @@ namespace Soundux::Objects
             return false;
         }
 
+        disconnected = false;
         PipeWireApi::init(nullptr, nullptr);
         loop = PipeWireApi::main_loop_new(nullptr);
         if (!loop)
@@ -473,6 +571,28 @@ namespace Soundux::Objects
             Fancy::fancy.logTime().failure() << "Failed to connect context" << std::endl;
             return false;
         }
+
+        coreEvents = {};
+        coreEvents.version = PW_VERSION_CORE_EVENTS;
+        coreEvents.info = [](void *data, const pw_core_info *info) {
+            if (auto *thiz = reinterpret_cast<PipeWire *>(data))
+            {
+                thiz->onCoreInfo(info);
+            }
+        };
+        coreEvents.error = [](void *data, std::uint32_t id, [[maybe_unused]] int seq, int res, const char *message) {
+            auto *thiz = reinterpret_cast<PipeWire *>(data);
+            if (thiz && id == PW_ID_CORE && (res == -EPIPE || res == -ECONNRESET || res == -ESHUTDOWN))
+            {
+                Fancy::fancy.logTime().warning()
+                    << "PipeWire daemon disconnected (" << (message ? message : "connection closed") << ")"
+                    << std::endl;
+                thiz->disconnected = true;
+            }
+        };
+        pw_core_add_listener(core, &coreListener, &coreEvents, this); // NOLINT
+        coreListenerAdded = true;
+
         registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
         if (!registry)
         {
@@ -487,6 +607,8 @@ namespace Soundux::Objects
         pw_registry_add_listener(registry, &registryListener, &registryEvents, this); // NOLINT
         registryListenerAdded = true;
 
+        // First sync dumps globals & sends async binds; second sync flushes node/port/metadata info.
+        sync();
         sync();
 
         if (defaultMicrophone.empty())
@@ -508,10 +630,16 @@ namespace Soundux::Objects
         return pwLoop ? pw_loop_get_fd(pwLoop) : -1;
     }
 
+    bool PipeWire::isConnected() const
+    {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
+        return !disconnected && core != nullptr;
+    }
+
     bool PipeWire::processEvents()
     {
         std::unique_lock<std::recursive_mutex> lock(pipewireMutex, std::try_to_lock);
-        if (!lock.owns_lock() || !loop)
+        if (!lock.owns_lock() || !loop || disconnected)
         {
             return false;
         }
@@ -525,7 +653,13 @@ namespace Soundux::Objects
         graphChanged = false;
         for (int i = 0; i < 32; ++i)
         {
-            if (pw_loop_iterate(pwLoop, 0) <= 0)
+            const int res = pw_loop_iterate(pwLoop, 0);
+            if (res < 0 && res != -EINTR)
+            {
+                disconnected = true;
+                break;
+            }
+            if (res <= 0)
             {
                 break;
             }
@@ -538,15 +672,28 @@ namespace Soundux::Objects
     {
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (!loop && !context && !core && !registry && !metadata && !nullSinkProxy && linkProxies.empty() &&
-            !appCapture.sinkProxy && appCapture.links.empty())
+            boundGlobals.empty() && !appCapture.sinkProxy && appCapture.links.empty())
         {
             return;
         }
 
-        if (usingSounduxAsDefaultSource && metadata && core)
+        if (usingSounduxAsDefaultSource && metadata && core && !disconnected)
         {
             revertDefault();
         }
+        for (auto &[id, bg] : boundGlobals)
+        {
+            if (bg)
+            {
+                spa_hook_remove(&bg->listener);
+                if (bg->proxy)
+                {
+                    PipeWireApi::proxy_destroy(bg->proxy);
+                }
+            }
+        }
+        boundGlobals.clear();
+
         for (auto &[linkId, proxy] : linkProxies)
         {
             if (proxy)
@@ -577,6 +724,7 @@ namespace Soundux::Objects
             PipeWireApi::proxy_destroy(nullSinkProxy);
             nullSinkProxy = nullptr;
         }
+        nullSinkNodeId = 0;
         if (metadata)
         {
             spa_hook_remove(&metadataListener);
@@ -596,6 +744,11 @@ namespace Soundux::Objects
         }
         if (core)
         {
+            if (coreListenerAdded)
+            {
+                spa_hook_remove(&coreListener);
+                coreListenerAdded = false;
+            }
             PipeWireApi::core_disconnect(core);
             core = nullptr;
         }
@@ -609,6 +762,7 @@ namespace Soundux::Objects
             PipeWireApi::main_loop_destroy(loop);
             loop = nullptr;
         }
+        disconnected = false;
         nodes->clear();
         ports->clear();
     }
@@ -616,48 +770,48 @@ namespace Soundux::Objects
     bool PipeWire::createNullSink()
     {
         pw_properties *props = PipeWireApi::properties_new(nullptr, nullptr);
-
         PipeWireApi::properties_set(props, PW_KEY_MEDIA_CLASS, "Audio/Sink");
         PipeWireApi::properties_set(props, PW_KEY_NODE_NAME, "soundux_sink");
+        PipeWireApi::properties_set(props, PW_KEY_NODE_DESCRIPTION, "Cuewire Virtual Sink");
         PipeWireApi::properties_set(props, PW_KEY_FACTORY_NAME, "support.null-audio-sink");
+        PipeWireApi::properties_set(props, "audio.position", "FL,FR");
+        PipeWireApi::properties_set(props, "node.virtual", "true");
+        PipeWireApi::properties_set(props, "object.linger", "false");
+        PipeWireApi::properties_set(props, "priority.session", "0");
+        PipeWireApi::properties_set(props, "priority.driver", "0");
 
-        auto *proxy = reinterpret_cast<pw_proxy *>(
-            pw_core_create_object(core, "adapter", PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, &props->dict, 0));
-
-        if (!proxy)
+        if (!createBoundNullSinkNode(props, "null sink", nullSinkProxy, nullSinkNodeId))
         {
-            Fancy::fancy.logTime().failure() << "Failed to create null sink node" << std::endl;
-            PipeWireApi::properties_free(props);
             return false;
         }
 
-        spa_hook listener{};
-        bool success = false;
-        pw_proxy_events linkEvent = {};
-        linkEvent.version = PW_VERSION_PROXY_EVENTS;
-        linkEvent.bound = [](void *data, [[maybe_unused]] std::uint32_t id) { *reinterpret_cast<bool *>(data) = true; };
-        linkEvent.error = [](void *data, [[maybe_unused]] int a, [[maybe_unused]] int b, const char *message) {
-            Fancy::fancy.logTime().failure()
-                << "Failed to create null sink: " << (message ? message : "unknown") << std::endl;
-            *reinterpret_cast<bool *>(data) = false;
-        };
-
-        PipeWireApi::proxy_add_listener(proxy, &listener, &linkEvent, &success);
-        sync();
-
-        spa_hook_remove(&listener);
-        PipeWireApi::properties_free(props);
-
-        if (success)
+        for (int attempt = 0; attempt < 30; ++attempt)
         {
-            nullSinkProxy = proxy;
+            sync();
+            std::size_t inCount = 0;
+            std::size_t outCount = 0;
+            auto snapshot = this->ports.copy();
+            for (const auto &[portId, port] : snapshot)
+            {
+                if (port.parentNode == nullSinkNodeId || port.portAlias.find("soundux_sink") != std::string::npos)
+                {
+                    if (port.direction == SPA_DIRECTION_INPUT)
+                    {
+                        ++inCount;
+                    }
+                    else if (port.direction == SPA_DIRECTION_OUTPUT)
+                    {
+                        ++outCount;
+                    }
+                }
+            }
+            if (inCount >= 2 && outCount >= 2)
+            {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        else
-        {
-            PipeWireApi::proxy_destroy(proxy);
-        }
-
-        return success;
+        return true;
     }
 
     bool PipeWire::createBoundNullSinkNode(pw_properties *props, const char *errorLabel, pw_proxy *&outProxy,
@@ -741,7 +895,7 @@ namespace Soundux::Objects
         pw_properties *props = PipeWireApi::properties_new(nullptr, nullptr);
         PipeWireApi::properties_set(props, PW_KEY_MEDIA_CLASS, "Audio/Sink");
         PipeWireApi::properties_set(props, PW_KEY_NODE_NAME, nodeName.c_str());
-        PipeWireApi::properties_set(props, PW_KEY_NODE_DESCRIPTION, "Soundux Recorder Capture");
+        PipeWireApi::properties_set(props, PW_KEY_NODE_DESCRIPTION, "Cuewire Recorder Capture");
         PipeWireApi::properties_set(props, PW_KEY_FACTORY_NAME, "support.null-audio-sink");
         PipeWireApi::properties_set(props, "audio.position", "FL,FR");
         PipeWireApi::properties_set(props, "node.virtual", "true");
@@ -862,7 +1016,9 @@ namespace Soundux::Objects
         {
             const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
                                              node.rawName);
-            if (!identity.empty() && isRecordingStream(node) && !node.isMonitor)
+            if (!identity.empty() && !isInternalAppName(identity) && !isInternalAppName(node.name) &&
+                !isInternalAppName(node.applicationBinary) && !isInternalAppName(node.rawName) &&
+                isRecordingStream(node) && !node.isMonitor)
             {
                 bool hasInput = false;
                 for (const auto &port : nodePorts(*scopedNodes, *scopedPorts, nodeId))
@@ -906,7 +1062,9 @@ namespace Soundux::Objects
         {
             const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
                                              node.rawName);
-            if (!identity.empty() && isPlaybackStream(node) && !node.isMonitor)
+            if (!identity.empty() && !isInternalAppName(identity) && !isInternalAppName(node.name) &&
+                !isInternalAppName(node.applicationBinary) && !isInternalAppName(node.rawName) &&
+                isPlaybackStream(node) && !node.isMonitor)
             {
                 bool hasOutput = false;
                 for (const auto &port : nodePorts(*scopedNodes, *scopedPorts, nodeId))
@@ -945,20 +1103,22 @@ namespace Soundux::Objects
         auto scopedNodes = nodes.scoped();
         for (const auto &[nodeId, node] : *scopedNodes)
         {
-            if (!isPlaybackStream(node))
+            const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
+                                             node.rawName);
+            if (!isPlaybackStream(node) || node.isMonitor || isInternalAppName(identity) ||
+                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary) ||
+                isInternalAppName(node.rawName))
             {
                 continue;
             }
-            if (appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers, node.rawName) == app ||
-                node.applicationBinary == app)
+            if (identity == app || node.applicationBinary == app)
             {
                 PipeWirePlaybackApp app;
                 app.pid = node.pid;
                 app.nodeId = nodeId;
                 app.name = LinuxAudioAppName::formatDisplayName(node.pid, node.name, node.applicationBinary,
                                                                 node.mediaName, node.applicationIdentifiers);
-                app.application = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
-                                              node.rawName);
+                app.application = identity;
                 return std::make_shared<PipeWirePlaybackApp>(app);
             }
         }
@@ -973,20 +1133,22 @@ namespace Soundux::Objects
         auto scopedNodes = nodes.scoped();
         for (const auto &[nodeId, node] : *scopedNodes)
         {
-            if (!isRecordingStream(node))
+            const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
+                                             node.rawName);
+            if (!isRecordingStream(node) || node.isMonitor || isInternalAppName(identity) ||
+                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary) ||
+                isInternalAppName(node.rawName))
             {
                 continue;
             }
-            if (appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers, node.rawName) == app ||
-                node.applicationBinary == app)
+            if (identity == app || node.applicationBinary == app)
             {
                 PipeWireRecordingApp app;
                 app.pid = node.pid;
                 app.nodeId = nodeId;
                 app.name = LinuxAudioAppName::formatDisplayName(node.pid, node.name, node.applicationBinary,
                                                                 node.mediaName, node.applicationIdentifiers);
-                app.application = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
-                                              node.rawName);
+                app.application = identity;
                 return std::make_shared<PipeWireRecordingApp>(app);
             }
         }
@@ -997,76 +1159,36 @@ namespace Soundux::Objects
     bool PipeWire::useAsDefault()
     {
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
-        if (!metadata)
-        {
-            Fancy::fancy.logTime().warning()
-                << "Could not set default source because PipeWire metadata is unavailable" << std::endl;
-            return false;
-        }
-
-        constexpr auto sounduxMonitor = "soundux_sink.monitor";
-        if (!usingSounduxAsDefaultSource && !defaultMicrophone.empty() && defaultMicrophone != sounduxMonitor)
-        {
-            defaultMicrophoneBeforeSoundux = defaultMicrophone;
-        }
-
-        auto value = nlohmann::json({{"name", sounduxMonitor}}).dump();
-        auto liveResult =
-            pw_metadata_set_property(metadata, 0, "default.audio.source", "Spa:String:JSON", value.c_str());
-        auto configuredResult =
-            pw_metadata_set_property(metadata, 0, "default.configured.audio.source", "Spa:String:JSON", value.c_str());
-        if (liveResult < 0 || configuredResult < 0)
-        {
-            Fancy::fancy.logTime().warning()
-                << "Failed to set PipeWire default source to " << sounduxMonitor << std::endl;
-            return false;
-        }
-
         usingSounduxAsDefaultSource = true;
-        defaultMicrophone = sounduxMonitor;
-        sync();
         return true;
     }
 
     bool PipeWire::revertDefault()
     {
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
-        if (!metadata || defaultMicrophoneBeforeSoundux.empty())
-        {
-            usingSounduxAsDefaultSource = false;
-            return true;
-        }
-
-        auto value = nlohmann::json({{"name", defaultMicrophoneBeforeSoundux}}).dump();
-        auto liveResult =
-            pw_metadata_set_property(metadata, 0, "default.audio.source", "Spa:String:JSON", value.c_str());
-        auto configuredResult =
-            pw_metadata_set_property(metadata, 0, "default.configured.audio.source", "Spa:String:JSON", value.c_str());
-        if (liveResult < 0 || configuredResult < 0)
-        {
-            Fancy::fancy.logTime().warning()
-                << "Failed to restore PipeWire default source to " << defaultMicrophoneBeforeSoundux << std::endl;
-            return false;
-        }
-
-        defaultMicrophone = defaultMicrophoneBeforeSoundux;
-        defaultMicrophoneBeforeSoundux.clear();
         usingSounduxAsDefaultSource = false;
-        sync();
+        if (metadata && !defaultMicrophoneBeforeSoundux.empty())
+        {
+            auto value = nlohmann::json({{"name", defaultMicrophoneBeforeSoundux}}).dump();
+            pw_metadata_set_property(metadata, 0, "default.audio.source", "Spa:String:JSON", value.c_str());
+            defaultMicrophone = defaultMicrophoneBeforeSoundux;
+            defaultMicrophoneBeforeSoundux.clear();
+            sync();
+        }
         return true;
     }
 
     bool PipeWire::muteInput(bool state)
     {
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
-        // TODO(pipewire): Research if it's possible to mute the device instead of the node.
         auto copy = nodes.copy();
         for (const auto &node : copy)
         {
             if (node.second.rawName == defaultMicrophone)
             {
-                auto *boundNode = reinterpret_cast<pw_node *>(pw_registry_bind(
-                    registry, node.second.id, PW_TYPE_INTERFACE_Node, PW_VERSION_NODE, sizeof(PipeWire)));
+                auto *boundNode =
+                    reinterpret_cast<pw_node *>(pw_registry_bind(registry, node.second.id, PW_TYPE_INTERFACE_Node,
+                                                                 PW_VERSION_NODE, 0));
 
                 if (boundNode)
                 {
@@ -1108,6 +1230,10 @@ namespace Soundux::Objects
             Fancy::fancy.logTime().warning() << "Invalid app" << std::endl;
             return false;
         }
+        if (isInternalAppName(app->application) || isInternalAppName(app->name))
+        {
+            return false;
+        }
         auto pipeWireApp = std::dynamic_pointer_cast<PipeWireRecordingApp>(app);
         if (!pipeWireApp)
         {
@@ -1119,16 +1245,17 @@ namespace Soundux::Objects
         auto nodes = this->nodes.copy();
         auto ports = this->ports.copy();
 
-        std::map<std::uint32_t, std::uint32_t> desiredTargetToSourcePort;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> desiredLinks;
         for (const auto &[nodeId, node] : nodes)
         {
-            if (!isRecordingStream(node))
+            const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
+                                             node.rawName);
+            if (!isRecordingStream(node) || node.isMonitor || isInternalAppName(identity) ||
+                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary))
             {
                 continue;
             }
-            if (appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers, node.rawName) !=
-                    app->application &&
-                node.applicationBinary != app->application)
+            if (identity != app->application && node.applicationBinary != app->application)
                 continue;
 
             for (const auto &[portId, port] : ports)
@@ -1137,19 +1264,14 @@ namespace Soundux::Objects
                 {
                     for (const auto &nodePort : nodePorts(nodes, ports, nodeId))
                     {
-                        if (desiredTargetToSourcePort.count(nodePort.id))
-                        {
-                            continue;
-                        }
-
                         if (nodePort.direction == SPA_DIRECTION_INPUT)
                         {
                             if (nodePort.side == Side::UNDEFINED || port.side == Side::UNDEFINED)
                                 continue;
 
-                            if (nodePort.side == port.side || nodePort.side == Side::MONO)
+                            if (nodePort.side == port.side || nodePort.side == Side::MONO || port.side == Side::MONO)
                             {
-                                desiredTargetToSourcePort.emplace(nodePort.id, portId);
+                                desiredLinks.emplace(nodePort.id, portId);
                             }
                         }
                     }
@@ -1160,7 +1282,7 @@ namespace Soundux::Objects
         auto &existingLinks = soundInputLinks[app->application];
         for (auto it = existingLinks.begin(); it != existingLinks.end();)
         {
-            if (!desiredTargetToSourcePort.count(it->first))
+            if (!desiredLinks.count(it->first))
             {
                 deleteLink(it->second);
                 it = existingLinks.erase(it);
@@ -1172,18 +1294,18 @@ namespace Soundux::Objects
         }
 
         bool success = false;
-        for (const auto &[targetPortId, sourcePortId] : desiredTargetToSourcePort)
+        for (const auto &pair : desiredLinks)
         {
-            if (existingLinks.count(targetPortId))
+            if (existingLinks.count(pair))
             {
                 success = true;
                 continue;
             }
 
-            if (auto link = linkPorts(targetPortId, sourcePortId))
+            if (auto link = linkPorts(pair.first, pair.second))
             {
                 success = true;
-                existingLinks.emplace(targetPortId, *link);
+                existingLinks.emplace(pair, *link);
             }
         }
 
@@ -1201,7 +1323,7 @@ namespace Soundux::Objects
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         for (const auto &[appBinary, links] : soundInputLinks)
         {
-            for (const auto &[targetPortId, linkId] : links)
+            for (const auto &[pair, linkId] : links)
             {
                 deleteLink(linkId);
             }
@@ -1209,6 +1331,63 @@ namespace Soundux::Objects
         soundInputLinks.clear();
 
         return true;
+    }
+
+    bool PipeWire::linkPlaybackAppToPorts(const std::string &appId,
+                                          const std::vector<std::pair<std::uint32_t, Port>> &targetInputs,
+                                          std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> &linkMap)
+    {
+        if (appId.empty() || targetInputs.empty() || isInternalAppName(appId))
+        {
+            return false;
+        }
+
+        auto nodesSnapshot = this->nodes.copy();
+        auto portsSnapshot = this->ports.copy();
+
+        bool anyLinked = false;
+        for (const auto &[nodeId, node] : nodesSnapshot)
+        {
+            const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
+                                             node.rawName);
+            if (!isPlaybackStream(node) || node.isMonitor || isInternalAppName(identity) ||
+                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary))
+            {
+                continue;
+            }
+            if (identity != appId && node.applicationBinary != appId)
+            {
+                continue;
+            }
+
+            for (const auto &[inPortId, inPort] : targetInputs)
+            {
+                for (const auto &nodePort : nodePorts(nodesSnapshot, portsSnapshot, nodeId))
+                {
+                    if (nodePort.direction != SPA_DIRECTION_OUTPUT || nodePort.side == Side::UNDEFINED ||
+                        inPort.side == Side::UNDEFINED)
+                    {
+                        continue;
+                    }
+                    if (nodePort.side == inPort.side || nodePort.side == Side::MONO || inPort.side == Side::MONO)
+                    {
+                        const std::pair<std::uint32_t, std::uint32_t> key{inPortId, nodePort.id};
+                        if (linkMap.count(key))
+                        {
+                            anyLinked = true;
+                            continue;
+                        }
+                        if (auto link = linkPorts(inPortId, nodePort.id))
+                        {
+                            anyLinked = true;
+                            linkMap.emplace(key, *link);
+                        }
+                    }
+                }
+            }
+        }
+
+        return anyLinked;
     }
 
     bool PipeWire::passthroughFrom(std::shared_ptr<PlaybackApp> app)
@@ -1219,6 +1398,10 @@ namespace Soundux::Objects
             Fancy::fancy.logTime().warning() << "Invalid app" << std::endl;
             return false;
         }
+        if (isInternalAppName(app->application) || isInternalAppName(app->name))
+        {
+            return false;
+        }
 
         auto pipeWireApp = std::dynamic_pointer_cast<PipeWirePlaybackApp>(app);
         if (!pipeWireApp)
@@ -1227,9 +1410,14 @@ namespace Soundux::Objects
             return false;
         }
 
-        if (passthroughEntries.count(app->application) && !passthroughEntries.at(app->application).links.empty())
+        if (passthroughEntries.count(app->application))
         {
-            return true;
+            syncActiveRoutes();
+            if (!passthroughEntries.at(app->application).links.empty())
+            {
+                return true;
+            }
+            stopPassthrough(app->application);
         }
 
         PassthroughEntry entry;
@@ -1268,48 +1456,14 @@ namespace Soundux::Objects
             }
         }
 
-        auto nodes = this->nodes.copy();
-        auto ports = this->ports.copy();
-
         bool success = false;
         if (!gainInputs.empty() && !gainOutputs.empty())
         {
-            for (const auto &[nodeId, node] : nodes)
-            {
-                if (!isPlaybackStream(node))
-                {
-                    continue;
-                }
-                if (appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers, node.rawName) !=
-                        app->application &&
-                    node.applicationBinary != app->application)
-                    continue;
-
-                std::set<std::uint32_t> linkedSourcePorts;
-                for (const auto &[inPortId, inPort] : gainInputs)
-                {
-                    for (const auto &nodePort : nodePorts(nodes, ports, nodeId))
-                    {
-                        if (linkedSourcePorts.count(nodePort.id) || nodePort.side == Side::UNDEFINED ||
-                            inPort.side == Side::UNDEFINED || nodePort.direction != SPA_DIRECTION_OUTPUT)
-                        {
-                            continue;
-                        }
-                        if (nodePort.side == inPort.side || nodePort.side == Side::MONO)
-                        {
-                            if (auto link = linkPorts(inPortId, nodePort.id))
-                            {
-                                success = true;
-                                linkedSourcePorts.emplace(nodePort.id);
-                                entry.links.emplace_back(*link);
-                            }
-                        }
-                    }
-                }
-            }
+            success = linkPlaybackAppToPorts(app->application, gainInputs, entry.links);
 
             if (success)
             {
+                auto ports = this->ports.copy();
                 for (const auto &[sinkInId, sinkInPort] : ports)
                 {
                     if (sinkInPort.direction != SPA_DIRECTION_INPUT ||
@@ -1324,7 +1478,7 @@ namespace Soundux::Objects
                         {
                             if (auto link = linkPorts(sinkInId, gainOutId))
                             {
-                                entry.links.emplace_back(*link);
+                                entry.links.emplace(std::make_pair(sinkInId, gainOutId), *link);
                             }
                         }
                     }
@@ -1335,7 +1489,7 @@ namespace Soundux::Objects
         // Fall back to direct app -> soundux_sink links if the gain node could not be wired
         if (!success)
         {
-            for (const auto &linkId : entry.links)
+            for (const auto &[pair, linkId] : entry.links)
             {
                 deleteLink(linkId);
             }
@@ -1348,43 +1502,16 @@ namespace Soundux::Objects
                 entry.gainNodeName.clear();
             }
 
-            for (const auto &[nodeId, node] : nodes)
+            std::vector<std::pair<std::uint32_t, Port>> sinkInputs;
+            auto ports = this->ports.copy();
+            for (const auto &[portId, port] : ports)
             {
-                if (!isPlaybackStream(node))
+                if (port.direction == SPA_DIRECTION_INPUT && port.portAlias.find("soundux_sink") != std::string::npos)
                 {
-                    continue;
-                }
-                if (appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers, node.rawName) !=
-                        app->application &&
-                    node.applicationBinary != app->application)
-                    continue;
-
-                std::set<std::uint32_t> linkedSourcePorts;
-                for (const auto &[portId, port] : ports)
-                {
-                    if (port.direction == SPA_DIRECTION_INPUT &&
-                        port.portAlias.find("soundux_sink") != std::string::npos)
-                    {
-                        for (const auto &nodePort : nodePorts(nodes, ports, nodeId))
-                        {
-                            if (linkedSourcePorts.count(nodePort.id) || nodePort.side == Side::UNDEFINED ||
-                                port.side == Side::UNDEFINED || nodePort.direction != SPA_DIRECTION_OUTPUT)
-                            {
-                                continue;
-                            }
-                            if (nodePort.side == port.side || nodePort.side == Side::MONO)
-                            {
-                                if (auto link = linkPorts(portId, nodePort.id))
-                                {
-                                    success = true;
-                                    linkedSourcePorts.emplace(nodePort.id);
-                                    entry.links.emplace_back(*link);
-                                }
-                            }
-                        }
-                    }
+                    sinkInputs.emplace_back(portId, port);
                 }
             }
+            success = linkPlaybackAppToPorts(app->application, sinkInputs, entry.links);
         }
 
         if (success)
@@ -1397,7 +1524,7 @@ namespace Soundux::Objects
         }
         else
         {
-            for (const auto &linkId : entry.links)
+            for (const auto &[pair, linkId] : entry.links)
             {
                 deleteLink(linkId);
             }
@@ -1463,7 +1590,7 @@ namespace Soundux::Objects
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         if (auto it = passthroughEntries.find(app); it != passthroughEntries.end())
         {
-            for (const auto &id : it->second.links)
+            for (const auto &[pair, id] : it->second.links)
             {
                 deleteLink(id);
             }
@@ -1488,7 +1615,7 @@ namespace Soundux::Objects
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         for (const auto &[appBinary, entry] : passthroughEntries)
         {
-            for (const auto &id : entry.links)
+            for (const auto &[pair, id] : entry.links)
             {
                 deleteLink(id);
             }
@@ -1508,7 +1635,7 @@ namespace Soundux::Objects
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         stopAppCapture();
 
-        if (!app || !core)
+        if (!app || !core || isInternalAppName(app->application) || isInternalAppName(app->name))
         {
             return std::nullopt;
         }
@@ -1519,72 +1646,39 @@ namespace Soundux::Objects
             appCapture = {};
             return std::nullopt;
         }
+        appCapture.appId = app->application;
         appCapture.sinkName = sinkName;
 
         std::vector<std::pair<std::uint32_t, Port>> sinkInputs;
+        std::size_t sinkOutputs = 0;
         for (int attempt = 0; attempt < 30; ++attempt)
         {
             sync();
             sinkInputs.clear();
+            sinkOutputs = 0;
             auto snapshot = this->ports.copy();
             for (const auto &[portId, port] : snapshot)
             {
-                if (port.direction == SPA_DIRECTION_INPUT &&
-                    (port.parentNode == appCapture.sinkNodeId || port.portAlias.find(sinkName) != std::string::npos))
+                if (port.parentNode == appCapture.sinkNodeId || port.portAlias.find(sinkName) != std::string::npos)
                 {
-                    sinkInputs.emplace_back(portId, port);
+                    if (port.direction == SPA_DIRECTION_INPUT)
+                    {
+                        sinkInputs.emplace_back(portId, port);
+                    }
+                    else if (port.direction == SPA_DIRECTION_OUTPUT)
+                    {
+                        ++sinkOutputs;
+                    }
                 }
             }
-            if (sinkInputs.size() >= 2)
+            if (sinkInputs.size() >= 2 && sinkOutputs >= 2)
             {
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
-        auto nodesSnapshot = this->nodes.copy();
-        auto portsSnapshot = this->ports.copy();
-        bool success = false;
-
-        if (!sinkInputs.empty())
-        {
-            for (const auto &[nodeId, node] : nodesSnapshot)
-            {
-                if (!isPlaybackStream(node) || node.isMonitor)
-                {
-                    continue;
-                }
-                if (appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers, node.rawName) !=
-                        app->application &&
-                    node.applicationBinary != app->application)
-                {
-                    continue;
-                }
-
-                std::set<std::uint32_t> linkedSourcePorts;
-                for (const auto &[inPortId, inPort] : sinkInputs)
-                {
-                    for (const auto &nodePort : nodePorts(nodesSnapshot, portsSnapshot, nodeId))
-                    {
-                        if (linkedSourcePorts.count(nodePort.id) || nodePort.side == Side::UNDEFINED ||
-                            inPort.side == Side::UNDEFINED || nodePort.direction != SPA_DIRECTION_OUTPUT)
-                        {
-                            continue;
-                        }
-                        if (nodePort.side == inPort.side || nodePort.side == Side::MONO)
-                        {
-                            if (auto link = linkPorts(inPortId, nodePort.id))
-                            {
-                                success = true;
-                                linkedSourcePorts.emplace(nodePort.id);
-                                appCapture.links.emplace_back(*link);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
+        const bool success = linkPlaybackAppToPorts(app->application, sinkInputs, appCapture.links);
         if (!success)
         {
             Fancy::fancy.logTime().warning()
@@ -1597,25 +1691,67 @@ namespace Soundux::Objects
         return sinkName + ".monitor";
     }
 
+    void PipeWire::syncActiveRoutes()
+    {
+        std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
+        if (disconnected || !core || (passthroughEntries.empty() && appCapture.appId.empty()))
+        {
+            return;
+        }
+
+        auto snapshot = this->ports.copy();
+        for (auto &[appId, entry] : passthroughEntries)
+        {
+            if (entry.gainNodeId == 0 && entry.gainNodeName.empty())
+            {
+                continue;
+            }
+            std::vector<std::pair<std::uint32_t, Port>> gainInputs;
+            for (const auto &[portId, port] : snapshot)
+            {
+                if (port.direction == SPA_DIRECTION_INPUT &&
+                    (port.parentNode == entry.gainNodeId ||
+                     port.portAlias.find(entry.gainNodeName) != std::string::npos))
+                {
+                    gainInputs.emplace_back(portId, port);
+                }
+            }
+            linkPlaybackAppToPorts(appId, gainInputs, entry.links);
+        }
+
+        if (!appCapture.appId.empty() && appCapture.sinkNodeId != 0)
+        {
+            std::vector<std::pair<std::uint32_t, Port>> sinkInputs;
+            for (const auto &[portId, port] : snapshot)
+            {
+                if (port.direction == SPA_DIRECTION_INPUT &&
+                    (port.parentNode == appCapture.sinkNodeId ||
+                     port.portAlias.find(appCapture.sinkName) != std::string::npos))
+                {
+                    sinkInputs.emplace_back(portId, port);
+                }
+            }
+            linkPlaybackAppToPorts(appCapture.appId, sinkInputs, appCapture.links);
+        }
+    }
+
     void PipeWire::stopAppCapture()
     {
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
         const bool hadResources =
             !appCapture.links.empty() || appCapture.sinkProxy != nullptr || !appCapture.sinkName.empty();
 
-        for (const auto &linkId : appCapture.links)
+        for (const auto &[pair, linkId] : appCapture.links)
         {
             deleteLink(linkId);
         }
-        appCapture.links.clear();
 
         if (appCapture.sinkProxy)
         {
             PipeWireApi::proxy_destroy(appCapture.sinkProxy);
             appCapture.sinkProxy = nullptr;
         }
-        appCapture.sinkNodeId = 0;
-        appCapture.sinkName.clear();
+        appCapture = {};
 
         if (hadResources)
         {

@@ -87,6 +87,11 @@ namespace Soundux
             {
                 return false;
             }
+            virtual bool isConnected() const
+            {
+                return true;
+            }
+            virtual void syncActiveRoutes() {}
             virtual ~AudioBackend() = default;
         };
     } // namespace Objects

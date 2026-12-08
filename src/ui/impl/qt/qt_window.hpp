@@ -159,6 +159,7 @@ namespace Soundux::Objects
         QSocketNotifier *pipewireNotifier = nullptr;
         QTimer *audioDebounceTimer = nullptr;
         QTimer *audioFallbackTimer = nullptr;
+        QTimer *pipewireReconnectTimer = nullptr;
         QFileSystemWatcher *tabFolderWatcher = nullptr;
         QTimer *tabWatchDebounce = nullptr;
         std::set<std::string> dirtyWatchedPaths;
@@ -177,6 +178,7 @@ namespace Soundux::Objects
         void updateTrayState();
         void setupAudioRefresh();
         void stopAudioRefresh();
+        void schedulePipeWireReconnect();
         void refreshAudioApps(bool force = false);
         void checkVersionAsync();
 

@@ -1098,8 +1098,14 @@ namespace Soundux::Objects
             bool addedSeparator = false;
             for (const auto &app : apps)
             {
-                if (!app || app->application.empty() ||
-                    app->application.find("soundux") != std::string::npos ||
+                if (!app || app->application.empty())
+                {
+                    continue;
+                }
+                const QString appIdLower = QString::fromStdString(app->application).toLower();
+                const QString appNameLower = QString::fromStdString(app->name).toLower();
+                if (appIdLower.contains(QLatin1String("soundux")) || appIdLower.contains(QLatin1String("cuewire")) ||
+                    appNameLower.contains(QLatin1String("soundux")) || appNameLower.contains(QLatin1String("cuewire")) ||
                     !seenApps.insert(app->application).second)
                 {
                     continue;
@@ -1259,6 +1265,10 @@ namespace Soundux::Objects
         QStringList args = {QStringLiteral("-y"),
                             QStringLiteral("-f"),
                             QStringLiteral("pulse"),
+                            QStringLiteral("-name"),
+                            QStringLiteral("cuewire-recorder"),
+                            QStringLiteral("-stream_name"),
+                            QStringLiteral("cuewire-recorder"),
                             QStringLiteral("-i"),
                             pulseInput,
                             QStringLiteral("-ac"),
@@ -1281,6 +1291,11 @@ namespace Soundux::Objects
         lastRecordedPath = outPath.u8string();
         trimBtn->setEnabled(false);
 
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        env.insert(
+            QStringLiteral("PULSE_PROP"),
+            QStringLiteral("application.name=cuewire-recorder application.id=cuewire-recorder media.name=cuewire-recorder"));
+        process->setProcessEnvironment(env);
         process->start(QStringLiteral("ffmpeg"), args);
         if (!process->waitForStarted(5000))
         {

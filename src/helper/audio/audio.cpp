@@ -326,7 +326,7 @@ namespace Soundux::Objects
         }
         else
         {
-            config.playback.pDeviceID = &defaultDevCopy.raw.id;
+            config.playback.pDeviceID = nullptr;
         }
 
         if (ma_device_init(nullptr, &config, device) != MA_SUCCESS)
@@ -377,7 +377,15 @@ namespace Soundux::Objects
         pSound->endFrame = endFrame;
         pSound->readFrames.store(startFrame);
         pSound->readInMs.store((startFrame > 0 && sound.startMs) ? *sound.startMs : 0);
-        pSound->playbackDevice = playbackDevice ? *playbackDevice : defaultDevCopy;
+        if (playbackDevice)
+        {
+            pSound->playbackDevice = *playbackDevice;
+        }
+        else
+        {
+            pSound->playbackDevice = defaultDevCopy;
+            pSound->playbackDevice.isDefault = true;
+        }
         pSound->lengthInMs =
             (config.sampleRate > 0)
                 ? static_cast<std::uint64_t>(static_cast<double>(pSound->length) /

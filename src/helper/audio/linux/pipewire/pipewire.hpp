@@ -1,8 +1,10 @@
 #if defined(__linux__)
 #include "../backend.hpp"
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <utility>
 #include <var_guard.hpp>
 #include <vector>
 
@@ -42,7 +44,7 @@ namespace Soundux
 
         struct Node
         {
-            std::uint32_t id;
+            std::uint32_t id = 0;
             std::string name;
             std::uint32_t pid = 0;
             std::string rawName;
@@ -51,7 +53,6 @@ namespace Soundux
             std::string mediaName;
             std::string applicationBinary;
             std::vector<std::string> applicationIdentifiers;
-            std::map<std::uint32_t, Port> ports;
         };
 
         struct PipeWirePlaybackApp : public PlaybackApp
@@ -79,10 +80,14 @@ namespace Soundux
             pw_metadata *metadata = nullptr;
             std::uint32_t metadataGlobalId = 0;
             pw_proxy *nullSinkProxy = nullptr;
+            std::uint32_t nullSinkNodeId = 0;
             std::uint32_t version = 0;
             std::string defaultMicrophone;
             std::string defaultMicrophoneBeforeSoundux;
 
+            spa_hook coreListener{};
+            bool coreListenerAdded = false;
+            pw_core_events coreEvents{};
             spa_hook registryListener{};
             bool registryListenerAdded = false;
             pw_registry_events registryEvents{};
@@ -90,6 +95,7 @@ namespace Soundux
             pw_metadata_events metadataEvents{};
             bool usingSounduxAsDefaultSource = false;
             bool graphChanged = false;
+            bool disconnected = false;
 
           private:
             sxl::var_guard<std::map<std::uint32_t, Node>> nodes;
@@ -100,26 +106,34 @@ namespace Soundux
             void onCoreInfo(const pw_core_info *);
 
           private:
+            struct BoundGlobal
+            {
+                pw_proxy *proxy = nullptr;
+                spa_hook listener{};
+            };
+
             struct PassthroughEntry
             {
                 pw_proxy *gainNodeProxy = nullptr;
                 std::uint32_t gainNodeId = 0;
                 std::string gainNodeName;
-                std::vector<std::uint32_t> links;
+                std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> links;
                 float volume = 1.0f;
                 bool muted = false;
             };
             struct AppCaptureEntry
             {
+                std::string appId;
                 pw_proxy *sinkProxy = nullptr;
                 std::uint32_t sinkNodeId = 0;
                 std::string sinkName;
-                std::vector<std::uint32_t> links;
+                std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> links;
             };
 
             mutable std::recursive_mutex pipewireMutex;
+            std::map<std::uint32_t, std::unique_ptr<BoundGlobal>> boundGlobals;
             std::map<std::uint32_t, pw_proxy *> linkProxies;
-            std::map<std::string, std::map<std::uint32_t, std::uint32_t>> soundInputLinks;
+            std::map<std::string, std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t>> soundInputLinks;
             std::map<std::string, PassthroughEntry> passthroughEntries;
             AppCaptureEntry appCapture;
             std::uint32_t passthroughNodeSeq = 0;
@@ -133,6 +147,9 @@ namespace Soundux
             bool createPassthroughGainNode(const std::string &nodeName, pw_proxy *&outProxy, std::uint32_t &outNodeId);
             bool createAppCaptureSink(const std::string &nodeName, pw_proxy *&outProxy, std::uint32_t &outNodeId);
             bool applyPassthroughProps(const PassthroughEntry &entry);
+            bool linkPlaybackAppToPorts(const std::string &appId,
+                                        const std::vector<std::pair<std::uint32_t, Port>> &targetInputs,
+                                        std::map<std::pair<std::uint32_t, std::uint32_t>, std::uint32_t> &linkMap);
             bool deleteLink(std::uint32_t);
             std::optional<int> linkPorts(std::uint32_t, std::uint32_t);
 
@@ -182,6 +199,8 @@ namespace Soundux
 
             int getEventFd() const override;
             bool processEvents() override;
+            bool isConnected() const override;
+            void syncActiveRoutes() override;
         };
     } // namespace Objects
 } // namespace Soundux

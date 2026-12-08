@@ -1840,12 +1840,29 @@ namespace Soundux::Objects
         {
             pipewireNotifier = new QSocketNotifier(fd, QSocketNotifier::Read, app.get());
             QObject::connect(pipewireNotifier, &QSocketNotifier::activated, app.get(), [this] {
+                if (Globals::gAudioBackend && !Globals::gAudioBackend->isConnected())
+                {
+                    if (pipewireNotifier)
+                    {
+                        pipewireNotifier->setEnabled(false);
+                    }
+                    schedulePipeWireReconnect();
+                    return;
+                }
                 if (Globals::gAudioBackend && Globals::gAudioBackend->processEvents())
                 {
                     if (audioDebounceTimer)
                     {
                         audioDebounceTimer->start();
                     }
+                }
+                if (Globals::gAudioBackend && !Globals::gAudioBackend->isConnected())
+                {
+                    if (pipewireNotifier)
+                    {
+                        pipewireNotifier->setEnabled(false);
+                    }
+                    schedulePipeWireReconnect();
                 }
             });
             Fancy::fancy.logTime().message() << "Event-driven PipeWire device monitoring enabled" << std::endl;
@@ -1857,6 +1874,47 @@ namespace Soundux::Objects
             QObject::connect(audioFallbackTimer, &QTimer::timeout, app.get(), [this] { refreshAudioApps(false); });
             audioFallbackTimer->start();
         }
+    }
+
+    void QtWindow::schedulePipeWireReconnect()
+    {
+        if (shuttingDown || !app || Globals::gSettings.audioBackend != Enums::BackendType::PipeWire)
+        {
+            return;
+        }
+        if (pipewireReconnectTimer && pipewireReconnectTimer->isActive())
+        {
+            return;
+        }
+
+        showStatusMessage(QObject::tr("PipeWire disconnected — reconnecting..."), true);
+
+        if (!pipewireReconnectTimer)
+        {
+            pipewireReconnectTimer = new QTimer(app.get());
+            pipewireReconnectTimer->setInterval(2000);
+            QObject::connect(pipewireReconnectTimer, &QTimer::timeout, app.get(), [this] {
+                if (shuttingDown || Globals::gSettings.audioBackend != Enums::BackendType::PipeWire)
+                {
+                    pipewireReconnectTimer->stop();
+                    return;
+                }
+                if (auto nextBackend = AudioBackend::createInstance(Enums::BackendType::PipeWire))
+                {
+                    pipewireReconnectTimer->stop();
+                    if (Globals::gAudioBackend)
+                    {
+                        Globals::gAudioBackend->destroy();
+                    }
+                    Globals::gAudioBackend = std::move(nextBackend);
+                    Globals::gAudio.setup();
+                    setupAudioRefresh();
+                    refreshAudioApps(true);
+                    showStatusMessage(QObject::tr("Reconnected to PipeWire"), false);
+                }
+            });
+        }
+        pipewireReconnectTimer->start();
     }
 
     void QtWindow::stopAudioRefresh()
@@ -1879,6 +1937,12 @@ namespace Soundux::Objects
             delete audioFallbackTimer;
             audioFallbackTimer = nullptr;
         }
+        if (pipewireReconnectTimer)
+        {
+            pipewireReconnectTimer->stop();
+            delete pipewireReconnectTimer;
+            pipewireReconnectTimer = nullptr;
+        }
     }
 
     void QtWindow::refreshAudioApps(bool force)
@@ -1886,6 +1950,11 @@ namespace Soundux::Objects
         if (shuttingDown || !outputTargetBtn || !outputTargetMenu)
         {
             return;
+        }
+
+        if (Globals::gAudioBackend)
+        {
+            Globals::gAudioBackend->syncActiveRoutes();
         }
 
         auto outputs = getOutputs();
@@ -1932,7 +2001,9 @@ namespace Soundux::Objects
             {
                 for (const auto &output : outputs)
                 {
-                    if (output->isActive && output->application.find("soundux") == std::string::npos)
+                    const QString appLower = QString::fromStdString(output->application).toLower();
+                    if (output->isActive && !appLower.contains(QLatin1String("soundux")) &&
+                        !appLower.contains(QLatin1String("cuewire")))
                     {
                         if (auto recApp = Globals::gAudioBackend->getRecordingApp(output->application))
                         {

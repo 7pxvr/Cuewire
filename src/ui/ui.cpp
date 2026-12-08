@@ -18,6 +18,21 @@
 
 namespace Soundux::Objects
 {
+    static bool isInternalAudioApp(const std::string &app)
+    {
+        if (app.empty())
+        {
+            return false;
+        }
+        std::string lower;
+        lower.reserve(app.size());
+        for (unsigned char c : app)
+        {
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        }
+        return lower.find("soundux") != std::string::npos || lower.find("cuewire") != std::string::npos;
+    }
+
 #if defined(__linux__)
     static bool inputSoundToActiveRecordingApps()
     {
@@ -29,7 +44,7 @@ namespace Soundux::Objects
         bool success = true;
         for (const auto &app : Globals::gAudioBackend->getRecordingApps())
         {
-            if (!app || app->application.find("soundux") != std::string::npos)
+            if (!app || isInternalAudioApp(app->application) || isInternalAudioApp(app->name))
             {
                 continue;
             }
@@ -1075,7 +1090,7 @@ namespace Soundux::Objects
             auto streams = Globals::gAudioBackend->getRecordingApps();
             for (auto &stream : streams)
             {
-                if (!stream || stream->application.find("soundux") != std::string::npos)
+                if (!stream || isInternalAudioApp(stream->application) || isInternalAudioApp(stream->name))
                 {
                     continue;
                 }
@@ -1164,7 +1179,7 @@ namespace Soundux::Objects
 
             for (auto &stream : streams)
             {
-                if (!stream || stream->application.find("soundux") != std::string::npos)
+                if (!stream || isInternalAudioApp(stream->application) || isInternalAudioApp(stream->name))
                 {
                     continue;
                 }
