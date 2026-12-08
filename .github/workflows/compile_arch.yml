@@ -1,48 +1,52 @@
+name: Build Pacman Package
+
 on:
   push:
     branches: [master]
     paths-ignore:
       - "**/README.md"
-      - "**/compile_linux.yml"
-      - "**/compile_windows.yml"
-      - "**/build_flatpak.yml"
+      - "**/CONTRIBUTING.md"
       - "**/.all-contributorsrc"
-      - "**/upload_full_src.yml"
-      - "**/windows_debug.yml"
-      - "**/upload_binaries_to_draft.yml"
+      - "scripts/release.sh"
+      - ".github/workflows/release.yml"
   pull_request:
     branches: [master]
 
-name: Build Pacman Package
 permissions:
   contents: read
 
 jobs:
   build-pacman:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-latest
     container:
       image: archlinux:latest
 
     steps:
-      - name: Install system dependencies
+      - name: Install build dependencies
         run: |
           pacman -Syu --noconfirm
-          pacman -S --noconfirm --needed base-devel brotli cmake git hicolor-icon-theme libpulse libx11 libxi libxtst ninja pipewire pkgconf qt6-base qt6-svg zlib
+          pacman -S --noconfirm --needed \
+            base-devel brotli cmake git hicolor-icon-theme libelf libpulse \
+            libx11 libxi libxtst ninja pipewire pkgconf qt6-base qt6-svg zlib
 
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
         with:
           submodules: recursive
+          fetch-depth: 0
 
       - name: Build pacman package
         run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
           useradd -m builder
-          chown -R builder:builder "$GITHUB_WORKSPACE"
-          cd deployment/pacman
+          mkdir -p /tmp/pkgbuild
+          cp deployment/pacman/PKGBUILD /tmp/pkgbuild/PKGBUILD
+          chown -R builder:builder "$GITHUB_WORKSPACE" /tmp/pkgbuild
+          cd /tmp/pkgbuild
           runuser -u builder -- env SOUNDUX_SOURCE_DIR="$GITHUB_WORKSPACE" makepkg --noconfirm --cleanbuild
 
-      - name: Upload pacman package
+      - name: Upload pacman package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Pacman package
-          path: deployment/pacman/cuewire-*.pkg.tar.zst
+          name: cuewire-pacman-package
+          path: /tmp/pkgbuild/cuewire-*.pkg.tar.zst

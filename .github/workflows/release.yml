@@ -1,0 +1,176 @@
+name: Release Cuewire
+
+on:
+  push:
+    tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing version tag to build and release (e.g. 0.3.4)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  check-existing:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
+
+    steps:
+      - name: Resolve release tag
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${{ github.ref_name }}"
+          fi
+          TAG="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Check whether release asset already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          ASSET="cuewire-${TAG}-1-x86_64.pkg.tar.zst"
+          if gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$ASSET"; then
+            echo "Release ${TAG} already contains ${ASSET}; skipping rebuild to preserve existing checksum."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-release:
+    needs: check-existing
+    if: needs.check-existing.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    outputs:
+      pkg_sha256: ${{ steps.pkg.outputs.sha256 }}
+
+    steps:
+      - name: Install build and release tools
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed \
+            base-devel brotli cmake git github-cli hicolor-icon-theme libelf \
+            libpulse libx11 libxi libxtst ninja pipewire pkgconf qt6-base qt6-svg zlib
+
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check-existing.outputs.tag }}
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Build and verify pacman package
+        id: pkg
+        env:
+          TAG: ${{ needs.check-existing.outputs.tag }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          useradd -m builder
+          mkdir -p /tmp/pkgbuild
+          cp deployment/pacman/PKGBUILD /tmp/pkgbuild/PKGBUILD
+          chown -R builder:builder "$GITHUB_WORKSPACE" /tmp/pkgbuild
+          cd /tmp/pkgbuild
+          runuser -u builder -- env SOUNDUX_SOURCE_DIR="$GITHUB_WORKSPACE" makepkg --noconfirm --cleanbuild
+
+          PKG_PATH="/tmp/pkgbuild/cuewire-${TAG}-1-x86_64.pkg.tar.zst"
+          test -f "$PKG_PATH"
+          strings /tmp/pkgbuild/pkg/cuewire/opt/cuewire/cuewire | grep -Fxq "$TAG"
+
+          SHA256="$(sha256sum "$PKG_PATH" | awk '{print $1}')"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+          echo "pkg_path=${PKG_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload pacman package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cuewire-pacman-package
+          path: ${{ steps.pkg.outputs.pkg_path }}
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check-existing.outputs.tag }}
+          PKG_PATH: ${{ steps.pkg.outputs.pkg_path }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PKG_PATH" --repo "${{ github.repository }}" --clobber
+          else
+            gh release create "$TAG" "$PKG_PATH" \
+              --repo "${{ github.repository }}" \
+              --title "Cuewire ${TAG}" \
+              --generate-notes
+          fi
+
+  publish-aur:
+    needs: [check-existing, build-and-release]
+    if: needs.check-existing.outputs.should_publish == 'true'
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+
+    steps:
+      - name: Publish cuewire and cuewire-bin to AUR
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          TAG: ${{ needs.check-existing.outputs.tag }}
+          PKG_SHA256: ${{ needs.build-and-release.outputs.pkg_sha256 }}
+        run: |
+          if [ -z "${AUR_SSH_PRIVATE_KEY:-}" ]; then
+            echo "AUR_SSH_PRIVATE_KEY secret not set; skipping AUR publish."
+            exit 0
+          fi
+
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed base-devel git openssh
+
+          useradd -m builder
+          install -d -m 700 -o builder -g builder /home/builder/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > /home/builder/.ssh/aur_ed25519
+          chmod 600 /home/builder/.ssh/aur_ed25519
+          ssh-keyscan -t ed25519,rsa aur.archlinux.org > /home/builder/.ssh/known_hosts 2>/dev/null
+          cat > /home/builder/.ssh/config <<'EOF'
+          Host aur.archlinux.org
+            User aur
+            IdentityFile /home/builder/.ssh/aur_ed25519
+            IdentitiesOnly yes
+          EOF
+          chmod 600 /home/builder/.ssh/config
+          chown -R builder:builder /home/builder/.ssh
+
+          runuser -u builder -- env TAG="$TAG" PKG_SHA256="$PKG_SHA256" bash -euo pipefail <<'EOS'
+            git config --global user.name "7pxvr"
+            git config --global user.email "grigorijl015@gmail.com"
+            mkdir -p /tmp/aur
+            for pkg in cuewire cuewire-bin; do
+              git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "/tmp/aur/${pkg}"
+              cd "/tmp/aur/${pkg}"
+              sed -i -E \
+                -e "s/^pkgver=.*/pkgver=${TAG}/" \
+                -e "s/^pkgrel=.*/pkgrel=1/" \
+                PKGBUILD
+              if [ "$pkg" = "cuewire-bin" ]; then
+                sed -i -E \
+                  -e "s/^sha256sums=\('.*'\)/sha256sums=('${PKG_SHA256}')/" \
+                  PKGBUILD
+              fi
+              makepkg --printsrcinfo > .SRCINFO
+              git add PKGBUILD .SRCINFO
+              if ! git diff --cached --quiet; then
+                git commit -m "Update to ${TAG}-1"
+                git push origin master
+              fi
+            done
+          EOS
