@@ -2,10 +2,12 @@
 #include "qt_window.hpp"
 #include "dialogs.hpp"
 #include "soundpad_dialogs.hpp"
+#include <QAbstractButton>
 #include <QAbstractSpinBox>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
+#include <QButtonGroup>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -29,11 +31,12 @@
 #include <QMetaObject>
 #include <QMimeData>
 #include <QMouseEvent>
+#include <QPainter>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
 #include <QResizeEvent>
-#include <QScrollArea>
 #include <QShortcut>
 #include <QSlider>
 #include <QSocketNotifier>
@@ -53,6 +56,7 @@
 #include <QVBoxLayout>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <core/global/globals.hpp>
 #include <csignal>
 #include <fancy.hpp>
@@ -103,7 +107,7 @@ namespace Soundux::Objects
                 case Enums::ErrorCode::FailedToRevertDefaultSource:
                     return QStringLiteral("Failed to restore default microphone");
                 case Enums::ErrorCode::FailedToSetDefaultSource:
-                    return QStringLiteral("Failed to set Soundux as default device");
+                    return QStringLiteral("Failed to set Cuewire as default device");
                 case Enums::ErrorCode::YtdlNotFound:
                     return QStringLiteral("yt-dlp/youtube-dl or ffmpeg is not installed");
                 case Enums::ErrorCode::YtdlInvalidUrl:
@@ -135,6 +139,7 @@ namespace Soundux::Objects
             std::error_code ec;
             auto exeDir = std::filesystem::canonical("/proc/self/exe", ec).parent_path();
             const std::vector<std::filesystem::path> candidates = {
+                "/usr/share/pixmaps/cuewire.png",
                 "/usr/share/pixmaps/soundux.png",
                 "/app/share/icons/hicolor/256x256/apps/io.github.Soundux.png",
                 exeDir / "assets" / "soundux.png",
@@ -151,6 +156,11 @@ namespace Soundux::Objects
             if (!embedded.isNull())
             {
                 return embedded;
+            }
+            QIcon themeCuewire = QIcon::fromTheme(QStringLiteral("cuewire"));
+            if (!themeCuewire.isNull())
+            {
+                return themeCuewire;
             }
             return QIcon::fromTheme(QStringLiteral("soundux"));
         }
@@ -253,20 +263,17 @@ namespace Soundux::Objects
         class AppKeyFilter : public QObject
         {
             QMainWindow *mainWindow;
+            std::function<void()> spacePauseHandler;
 
           public:
-            explicit AppKeyFilter(QMainWindow *mainWindow, QObject *parent = nullptr)
-                : QObject(parent), mainWindow(mainWindow)
+            AppKeyFilter(QMainWindow *mainWindow, std::function<void()> onSpacePause, QObject *parent = nullptr)
+                : QObject(parent), mainWindow(mainWindow), spacePauseHandler(std::move(onSpacePause))
             {
             }
 
           protected:
             bool eventFilter(QObject *watched, QEvent *event) override
             {
-                if (!Helpers::isWaylandSession())
-                {
-                    return false;
-                }
                 if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
                 {
                     return QObject::eventFilter(watched, event);
@@ -290,6 +297,25 @@ namespace Soundux::Objects
                 }
 
                 auto *keyEvent = static_cast<QKeyEvent *>(event);
+                if (event->type() == QEvent::KeyPress && keyEvent->key() == Qt::Key_Space &&
+                    !keyEvent->isAutoRepeat() && keyEvent->modifiers() == Qt::NoModifier)
+                {
+                    if (!qobject_cast<QAbstractButton *>(focus) && !qobject_cast<QComboBox *>(focus))
+                    {
+                        if (spacePauseHandler)
+                        {
+                            spacePauseHandler();
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (!Helpers::isWaylandSession())
+                {
+                    return false;
+                }
+
                 if (keyEvent->isAutoRepeat())
                 {
                     return false;
@@ -320,18 +346,31 @@ namespace Soundux::Objects
             std::function<void(int, int)> resizeHandler;
             std::function<void(bool)> visibilityHandler;
             std::function<void(const QList<QUrl> &)> dropHandler;
+            std::function<void()> paletteHandler;
 
           public:
             SounduxMainWindow(std::function<bool()> onClose, std::function<void(int, int)> onResize,
                               std::function<void(bool)> onVisibility,
-                              std::function<void(const QList<QUrl> &)> onDrop)
+                              std::function<void(const QList<QUrl> &)> onDrop,
+                              std::function<void()> onPaletteChanged)
                 : closeHandler(std::move(onClose)), resizeHandler(std::move(onResize)),
-                  visibilityHandler(std::move(onVisibility)), dropHandler(std::move(onDrop))
+                  visibilityHandler(std::move(onVisibility)), dropHandler(std::move(onDrop)),
+                  paletteHandler(std::move(onPaletteChanged))
             {
                 setAcceptDrops(true);
             }
 
           protected:
+            void changeEvent(QEvent *event) override
+            {
+                QMainWindow::changeEvent(event);
+                if ((event->type() == QEvent::PaletteChange ||
+                     event->type() == QEvent::ApplicationPaletteChange) &&
+                    paletteHandler)
+                {
+                    paletteHandler();
+                }
+            }
             void closeEvent(QCloseEvent *event) override
             {
                 if (closeHandler && !closeHandler())
@@ -405,6 +444,145 @@ namespace Soundux::Objects
                 }
             }
         };
+
+        class StayOpenMenu : public QMenu
+        {
+          public:
+            using QMenu::QMenu;
+
+          protected:
+            void mouseReleaseEvent(QMouseEvent *event) override
+            {
+                if (event->button() == Qt::LeftButton && rect().contains(event->position().toPoint()))
+                {
+                    if (QAction *act = activeAction(); act && act->isEnabled() && act->isCheckable())
+                    {
+                        act->trigger();
+                        event->accept();
+                        return;
+                    }
+                }
+                QMenu::mouseReleaseEvent(event);
+            }
+
+            void keyPressEvent(QKeyEvent *event) override
+            {
+                if (event->key() == Qt::Key_Space || event->key() == Qt::Key_Return ||
+                    event->key() == Qt::Key_Enter)
+                {
+                    if (QAction *act = activeAction(); act && act->isEnabled() && act->isCheckable())
+                    {
+                        act->trigger();
+                        event->accept();
+                        return;
+                    }
+                }
+                QMenu::keyPressEvent(event);
+            }
+        };
+
+        QIcon makeLinkIcon(const QColor &color)
+        {
+            QPixmap pm(32, 32);
+            pm.fill(Qt::transparent);
+            QPainter p(&pm);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setPen(QPen(color, 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.translate(16.0, 16.0);
+            p.rotate(-45.0);
+            p.drawRoundedRect(QRectF(-11.0, -4.5, 11.0, 9.0), 4.5, 4.5);
+            p.drawRoundedRect(QRectF(0.0, -4.5, 11.0, 9.0), 4.5, 4.5);
+            return QIcon(pm);
+        }
+
+        QIcon makeMutedMicIcon(const QColor &color)
+        {
+            QPixmap pm(32, 32);
+            pm.fill(Qt::transparent);
+            QPainter p(&pm);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setPen(QPen(color, 2.4, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+            p.drawRoundedRect(QRectF(12.0, 4.0, 8.0, 13.0), 4.0, 4.0);
+            p.drawArc(QRectF(8.5, 9.0, 15.0, 12.0), 180 * 16, 180 * 16);
+            p.drawLine(QPointF(16.0, 21.0), QPointF(16.0, 27.0));
+            p.drawLine(QPointF(11.0, 27.0), QPointF(21.0, 27.0));
+            p.setPen(QPen(QColor(QStringLiteral("#da4453")), 2.8, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(6.0, 26.0), QPointF(26.0, 6.0));
+            return QIcon(pm);
+        }
+
+        QIcon makePadGridIcon(const QColor &color)
+        {
+            QPixmap pm(32, 32);
+            pm.fill(Qt::transparent);
+            QPainter p(&pm);
+            p.setRenderHint(QPainter::Antialiasing);
+            p.setPen(Qt::NoPen);
+            p.setBrush(color);
+            for (int r = 0; r < 3; ++r)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    p.drawRoundedRect(QRectF(5.0 + c * 8.0, 5.0 + r * 8.0, 6.0, 6.0), 1.5, 1.5);
+                }
+            }
+            return QIcon(pm);
+        }
+
+        class VolumeSlider : public QSlider
+        {
+            bool dragging = false;
+
+            int valueForX(double x) const
+            {
+                constexpr double margin = 7.0;
+                const double span = std::max(1.0, static_cast<double>(width()) - 2.0 * margin);
+                const double norm = std::clamp((x - margin) / span, 0.0, 1.0);
+                return minimum() +
+                       static_cast<int>(std::lround(norm * static_cast<double>(maximum() - minimum())));
+            }
+
+          public:
+            using QSlider::QSlider;
+
+          protected:
+            void mousePressEvent(QMouseEvent *event) override
+            {
+                if (event->button() == Qt::LeftButton)
+                {
+                    dragging = true;
+                    setSliderDown(true);
+                    setValue(valueForX(event->position().x()));
+                    event->accept();
+                    return;
+                }
+                QSlider::mousePressEvent(event);
+            }
+
+            void mouseMoveEvent(QMouseEvent *event) override
+            {
+                if (dragging && (event->buttons() & Qt::LeftButton))
+                {
+                    setValue(valueForX(event->position().x()));
+                    event->accept();
+                    return;
+                }
+                QSlider::mouseMoveEvent(event);
+            }
+
+            void mouseReleaseEvent(QMouseEvent *event) override
+            {
+                if (dragging && event->button() == Qt::LeftButton)
+                {
+                    dragging = false;
+                    setSliderDown(false);
+                    setValue(valueForX(event->position().x()));
+                    event->accept();
+                    return;
+                }
+                QSlider::mouseReleaseEvent(event);
+            }
+        };
     } // namespace
 
     QtWindow::QtWindow() = default;
@@ -451,17 +629,31 @@ namespace Soundux::Objects
         Window::setup();
 
         app = std::make_unique<QApplication>(fakeArgc, fakeArgv);
-        QGuiApplication::setApplicationName(QStringLiteral("Soundux"));
-        QGuiApplication::setApplicationDisplayName(QStringLiteral("Soundux"));
+        QGuiApplication::setApplicationName(QStringLiteral("Cuewire"));
+        QGuiApplication::setApplicationDisplayName(QStringLiteral("Cuewire"));
         QGuiApplication::setApplicationVersion(QStringLiteral(SOUNDUX_VERSION));
-        QGuiApplication::setDesktopFileName(QStringLiteral("soundux"));
+        QGuiApplication::setDesktopFileName(QStringLiteral("cuewire"));
         app->setWindowIcon(loadAppIcon());
 
         applyTheme();
         buildUi();
         setupTray();
 
-        appKeyFilter = new AppKeyFilter(mainWindow.get(), app.get());
+        appKeyFilter = new AppKeyFilter(
+            mainWindow.get(),
+            [this] {
+                toggleSoundPlayback();
+                for (const auto &ps : Globals::gAudio.getPlayingSounds())
+                {
+                    if (!isGroupedRemoteSound(ps.id))
+                    {
+                        updatePlayingRowProgress(ps);
+                    }
+                }
+                updateLiveAndPlaybackControls();
+                updateMixerStyles();
+            },
+            app.get());
         app->installEventFilter(appKeyFilter);
 
         if (::pipe2(unixSignalPipe, O_NONBLOCK | O_CLOEXEC) == 0)
@@ -586,6 +778,16 @@ namespace Soundux::Objects
             }
         }
 #endif
+        updateMixerStyles();
+        if (mainWindow)
+        {
+            QTimer::singleShot(0, mainWindow.get(), [this] {
+                if (!shuttingDown)
+                {
+                    updateMixerStyles();
+                }
+            });
+        }
     }
 
     void QtWindow::buildMenuBar()
@@ -607,9 +809,12 @@ namespace Soundux::Objects
         fileMenu->addAction(
             themeOrStandardIcon(QStringLiteral("document-open-folder"), QStyle::SP_DirOpenIcon, mainWindow.get()),
             QObject::tr("&Open Current Folder"), [this] {
-                if (auto tab = Globals::gData.getTab(Globals::gSettings.selectedTab))
+                if (!Globals::gData.isOnFavorites && !Globals::gData.getTabs().empty())
                 {
-                    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(tab->path)));
+                    if (auto tab = Globals::gData.getTab(Globals::gSettings.selectedTab))
+                    {
+                        QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(tab->path)));
+                    }
                 }
             });
         fileMenu->addSeparator();
@@ -664,7 +869,7 @@ namespace Soundux::Objects
 
         auto *toolsMenu = mb->addMenu(QObject::tr("&Tools"));
         toolsMenu->addAction(
-            themeOrStandardIcon(QStringLiteral("media-record"), QStyle::SP_DialogNoButton, mainWindow.get()),
+            themeOrStandardIcon(QStringLiteral("media-record"), QStyle::SP_MediaPlay, mainWindow.get()),
             QObject::tr("&Audio Recorder..."), [this] { openRecorderDialog(); });
         toolsMenu->addAction(QObject::tr("&Hotkey Overview..."), QKeySequence(QStringLiteral("Ctrl+K")),
                              [this] { openHotkeyOverview(); });
@@ -675,6 +880,7 @@ namespace Soundux::Objects
                 {
                     downloaderDialog = new DownloaderDialog(this, mainWindow.get());
                 }
+                downloaderDialog->refreshTargetTab();
                 downloaderDialog->show();
                 downloaderDialog->raise();
                 downloaderDialog->activateWindow();
@@ -682,14 +888,15 @@ namespace Soundux::Objects
 
         auto *helpMenu = mb->addMenu(QObject::tr("&Help"));
         helpMenu->addAction(QObject::tr("Releases Page"), [] {
-            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/7pxvr/Soundux-mod/releases")));
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/7pxvr/Cuewire/releases")));
         });
-        helpMenu->addAction(QObject::tr("About & Soundux Info..."), [this] {
+        helpMenu->addAction(QObject::tr("About && Cuewire Info..."), [this] {
             if (!settingsDialog)
             {
                 settingsDialog = new SettingsDialog(this, trayAvailable, mainWindow.get());
             }
             settingsDialog->refreshValues();
+            settingsDialog->selectTab(3);
             settingsDialog->show();
             settingsDialog->raise();
             settingsDialog->activateWindow();
@@ -713,12 +920,13 @@ namespace Soundux::Objects
             [this](bool visible) {
                 if (trayShowHideAction)
                 {
-                    trayShowHideAction->setText(visible ? QObject::tr("Hide Soundux") : QObject::tr("Show Soundux"));
+                    trayShowHideAction->setText(visible ? QObject::tr("Hide Cuewire") : QObject::tr("Show Cuewire"));
                 }
             },
-            [this](const QList<QUrl> &urls) { handleDroppedUrls(urls); });
+            [this](const QList<QUrl> &urls) { handleDroppedUrls(urls); },
+            [this] { updateMixerStyles(); });
 
-        mainWindow->setWindowTitle(QStringLiteral("Soundux"));
+        mainWindow->setWindowTitle(QStringLiteral("Cuewire"));
         mainWindow->setWindowIcon(loadAppIcon());
         mainWindow->setMinimumSize(680, 460);
         mainWindow->resize(std::max(720, Globals::gData.width), std::max(480, Globals::gData.height));
@@ -729,13 +937,14 @@ namespace Soundux::Objects
         auto *toolbar = mainWindow->addToolBar(QObject::tr("Main"));
         toolbar->setMovable(false);
         toolbar->setFloatable(false);
-        toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        toolbar->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        toolbar->setIconSize(QSize(18, 18));
 
         searchEdit = new QLineEdit(toolbar);
         searchEdit->setPlaceholderText(QObject::tr("Search sounds... (Ctrl+F)"));
         searchEdit->setClearButtonEnabled(true);
-        searchEdit->setMinimumWidth(180);
-        searchEdit->setMaximumWidth(280);
+        searchEdit->setMinimumWidth(130);
+        searchEdit->setMaximumWidth(260);
         searchEdit->addAction(QIcon::fromTheme(QStringLiteral("edit-find")), QLineEdit::LeadingPosition);
         toolbar->addWidget(searchEdit);
 
@@ -754,19 +963,52 @@ namespace Soundux::Objects
         sequenceModeCombo = new QComboBox(toolbar);
         sequenceModeCombo->addItems(
             {QObject::tr("Single"), QObject::tr("Play Next"), QObject::tr("Loop Tab")});
+        sequenceModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
         sequenceModeCombo->setToolTip(QObject::tr("Playback sequence mode"));
         toolbar->addWidget(sequenceModeCombo);
 
         sortModeCombo = new QComboBox(toolbar);
         sortModeCombo->addItems(
-            {QObject::tr("Newest first"), QObject::tr("Oldest first"), QObject::tr("A → Z"), QObject::tr("Z → A")});
+            {QObject::tr("Newest"), QObject::tr("Oldest"), QObject::tr("A → Z"), QObject::tr("Z → A")});
+        sortModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
         sortModeCombo->setToolTip(QObject::tr("Sort sounds"));
         toolbar->addWidget(sortModeCombo);
 
-        viewModeCombo = new QComboBox(toolbar);
-        viewModeCombo->addItems({QObject::tr("List"), QObject::tr("Grid"), QObject::tr("Launchpad")});
-        viewModeCombo->setToolTip(QObject::tr("View mode"));
-        toolbar->addWidget(viewModeCombo);
+        auto *viewGroup = new QButtonGroup(toolbar);
+        viewGroup->setExclusive(true);
+
+        auto makeViewBtn = [&](int id, const QString &iconName, QStyle::StandardPixmap fallback,
+                               const QString &tip) {
+            auto *btn = new QToolButton(toolbar);
+            btn->setCheckable(true);
+            btn->setAutoRaise(true);
+            btn->setIcon(themeOrStandardIcon(iconName, fallback, toolbar));
+            btn->setIconSize(QSize(16, 16));
+            btn->setToolTip(tip);
+            viewGroup->addButton(btn, id);
+            toolbar->addWidget(btn);
+            return btn;
+        };
+
+        viewListBtn = makeViewBtn(static_cast<int>(Enums::ViewMode::List), QStringLiteral("view-list-details"),
+                                  QStyle::SP_FileDialogDetailedView, QObject::tr("List view"));
+        viewGridBtn = makeViewBtn(static_cast<int>(Enums::ViewMode::Grid), QStringLiteral("view-list-icons"),
+                                  QStyle::SP_FileDialogListView, QObject::tr("Grid view"));
+        viewPadBtn = new QToolButton(toolbar);
+        viewPadBtn->setCheckable(true);
+        viewPadBtn->setAutoRaise(true);
+        {
+            QIcon padIcon = QIcon::fromTheme(QStringLiteral("view-grid"));
+            if (padIcon.isNull())
+            {
+                padIcon = makePadGridIcon(toolbar->palette().color(QPalette::WindowText));
+            }
+            viewPadBtn->setIcon(padIcon);
+        }
+        viewPadBtn->setIconSize(QSize(16, 16));
+        viewPadBtn->setToolTip(QObject::tr("Launchpad view"));
+        viewGroup->addButton(viewPadBtn, static_cast<int>(Enums::ViewMode::EmulatedLaunchpad));
+        toolbar->addWidget(viewPadBtn);
 
         toolbar->addSeparator();
 
@@ -781,12 +1023,15 @@ namespace Soundux::Objects
         auto *passthroughAct =
             toolbar->addAction(themeOrStandardIcon(QStringLiteral("audio-card"), QStyle::SP_MediaVolume, mainWindow.get()),
                                QObject::tr("Passthrough"));
+        passthroughAct->setToolTip(QObject::tr("App Passthrough (Ctrl+G)"));
         auto *downloadAct =
             toolbar->addAction(themeOrStandardIcon(QStringLiteral("download"), QStyle::SP_ArrowDown, mainWindow.get()),
                                QObject::tr("Download"));
+        downloadAct->setToolTip(QObject::tr("Download audio (yt-dlp)"));
         auto *settingsAct = toolbar->addAction(
             themeOrStandardIcon(QStringLiteral("configure"), QStyle::SP_FileDialogDetailedView, mainWindow.get()),
             QObject::tr("Settings"));
+        settingsAct->setToolTip(QObject::tr("Preferences"));
 
         QObject::connect(randomAct, &QAction::triggered, mainWindow.get(), [this] {
             if (auto ps = playRandomSound())
@@ -811,6 +1056,7 @@ namespace Soundux::Objects
             {
                 downloaderDialog = new DownloaderDialog(this, mainWindow.get());
             }
+            downloaderDialog->refreshTargetTab();
             downloaderDialog->show();
             downloaderDialog->raise();
             downloaderDialog->activateWindow();
@@ -849,7 +1095,7 @@ namespace Soundux::Objects
         mainLayout->addWidget(updateBanner);
 
         QObject::connect(updBtn, &QPushButton::clicked, mainWindow.get(), [] {
-            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/7pxvr/Soundux-mod/releases")));
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/7pxvr/Cuewire/releases")));
         });
         QObject::connect(updDismiss, &QToolButton::clicked, updateBanner, &QWidget::hide);
 
@@ -860,7 +1106,7 @@ namespace Soundux::Objects
         auto *socLayout = new QHBoxLayout(switchOnConnectBanner);
         socLayout->setContentsMargins(8, 4, 8, 4);
         auto *socLabel = new QLabel(
-            QObject::tr("PulseAudio module-switch-on-connect is loaded and may interfere with Soundux routing."),
+            QObject::tr("PulseAudio module-switch-on-connect is loaded and may interfere with Cuewire routing."),
             switchOnConnectBanner);
         socLabel->setWordWrap(true);
         auto *socBtn = new QPushButton(QObject::tr("Unload Module"), switchOnConnectBanner);
@@ -894,6 +1140,7 @@ namespace Soundux::Objects
         tabBar->setMovable(true);
         tabBar->setUsesScrollButtons(true);
         tabBar->setDrawBase(false);
+        tabBar->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
         tabBar->setContextMenuPolicy(Qt::CustomContextMenu);
         tabRow->addWidget(tabBar);
 
@@ -936,6 +1183,13 @@ namespace Soundux::Objects
         gridList->setSpacing(6);
         gridList->setSelectionMode(QAbstractItemView::SingleSelection);
         gridList->setContextMenuPolicy(Qt::CustomContextMenu);
+        gridList->setStyleSheet(QStringLiteral(
+            "QListWidget { outline: 0; padding: 4px; }"
+            "QListWidget::item { background: palette(alternate-base); border: 1px solid palette(mid); "
+            "border-radius: 6px; padding: 6px; }"
+            "QListWidget::item:hover { border-color: palette(highlight); }"
+            "QListWidget::item:selected { background: palette(highlight); color: palette(highlighted-text); "
+            "border-color: palette(highlight); }"));
         viewStack->addWidget(gridList);
 
         // Empty State Page (index 2)
@@ -965,84 +1219,67 @@ namespace Soundux::Objects
         playingLayout->setSpacing(4);
         mainLayout->addWidget(playingFrame);
 
-        // ---- Bottom Controls (Two-Column Split: Outputs | Stacked Mixer) ----
+        // ---- Bottom Deck (Column 1: Routing | Column 2: Stacked Mixer | Column 3: Transport) ----
         auto *bottomFrame = new QFrame(central);
         bottomFrame->setFrameShape(QFrame::StyledPanel);
         auto *bottomLayout = new QHBoxLayout(bottomFrame);
         bottomLayout->setContentsMargins(10, 8, 10, 8);
-        bottomLayout->setSpacing(12);
+        bottomLayout->setSpacing(10);
 
-        // Left: Output Applications
-        auto *outputCol = new QVBoxLayout();
-        outputCol->setContentsMargins(0, 0, 0, 0);
-        outputCol->setSpacing(4);
+        // Column 1: Routing (Output Picker + Refresh over Route Mode)
+        auto *leftGrid = new QGridLayout();
+        leftGrid->setContentsMargins(0, 0, 0, 0);
+        leftGrid->setHorizontalSpacing(6);
+        leftGrid->setVerticalSpacing(6);
 
-        auto *outputHeaderRow = new QHBoxLayout();
-        outputHeaderRow->setContentsMargins(0, 0, 0, 0);
-        outputHeaderRow->setSpacing(6);
         outputsHeaderLabel = new QLabel(QObject::tr("Output:"), bottomFrame);
-        outputHeaderRow->addWidget(outputsHeaderLabel);
+        leftGrid->addWidget(outputsHeaderLabel, 0, 0);
+
+        outputTargetBtn = new QPushButton(QObject::tr("Default Mic (All Apps)"), bottomFrame);
+        outputTargetBtn->setIcon(
+            themeOrStandardIcon(QStringLiteral("audio-input-microphone"), QStyle::SP_MediaVolume, bottomFrame));
+        outputTargetBtn->setIconSize(QSize(16, 16));
+        outputTargetBtn->setMinimumWidth(160);
+        outputTargetBtn->setMaximumWidth(215);
+        outputTargetBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        outputTargetBtn->setToolTip(QObject::tr("Select Default Mic or specific recording applications"));
+        outputTargetMenu = new StayOpenMenu(outputTargetBtn);
+        outputTargetBtn->setMenu(outputTargetMenu);
+        QObject::connect(outputTargetMenu, &QMenu::aboutToShow, mainWindow.get(),
+                         [this] { refreshAudioApps(true); });
+        leftGrid->addWidget(outputTargetBtn, 0, 1);
 
         auto *refreshOutputsBtn = new QToolButton(bottomFrame);
         refreshOutputsBtn->setIcon(
             themeOrStandardIcon(QStringLiteral("view-refresh"), QStyle::SP_BrowserReload, bottomFrame));
         refreshOutputsBtn->setToolTip(QObject::tr("Refresh audio applications"));
         refreshOutputsBtn->setAutoRaise(true);
-        refreshOutputsBtn->setIconSize(QSize(14, 14));
-        outputHeaderRow->addWidget(refreshOutputsBtn);
+        refreshOutputsBtn->setIconSize(QSize(16, 16));
+        leftGrid->addWidget(refreshOutputsBtn, 0, 2);
 
-        defaultMicBtn = new QToolButton(bottomFrame);
-        defaultMicBtn->setText(QObject::tr("Default Mic"));
-        defaultMicBtn->setCheckable(true);
-        defaultMicBtn->setToolTip(
-            QObject::tr("Route audio through Soundux as default microphone (all voice apps). Uncheck to select "
-                        "individual apps."));
-        outputHeaderRow->addWidget(defaultMicBtn);
+        leftGrid->addWidget(new QLabel(QObject::tr("Route:"), bottomFrame), 1, 0);
 
         routingModeCombo = new QComboBox(bottomFrame);
         routingModeCombo->addItems(
             {QObject::tr("Speakers + Mic"), QObject::tr("Speakers Only"), QObject::tr("Mic Only")});
+        routingModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+        routingModeCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        routingModeCombo->setMinimumWidth(routingModeCombo->sizeHint().width());
         routingModeCombo->setToolTip(QObject::tr("Where sounds are routed (Shift+Click or Middle-Click previews locally)"));
-        outputHeaderRow->addWidget(routingModeCombo);
+        leftGrid->addWidget(routingModeCombo, 1, 1, 1, 2);
 
-        liveStatusLabel = new QLabel(QObject::tr("Idle"), bottomFrame);
-        liveStatusLabel->setAlignment(Qt::AlignCenter);
-        liveStatusLabel->setMinimumWidth(68);
-        outputHeaderRow->addWidget(liveStatusLabel);
+        bottomLayout->addLayout(leftGrid);
 
-        outputHeaderRow->addStretch(1);
-        outputCol->addLayout(outputHeaderRow);
+        auto *colDivider1 = new QFrame(bottomFrame);
+        colDivider1->setFrameShape(QFrame::VLine);
+        colDivider1->setFrameShadow(QFrame::Sunken);
+        bottomLayout->addWidget(colDivider1);
 
-        auto *outputsScroll = new QScrollArea(bottomFrame);
-        outputsScroll->setFrameShape(QFrame::NoFrame);
-        outputsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        outputsScroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        outputsScroll->setWidgetResizable(true);
-        outputsScroll->setFixedHeight(32);
-        outputsScroll->viewport()->setAutoFillBackground(false);
-
-        outputsContainer = new QWidget(outputsScroll);
-        outputsContainer->setAutoFillBackground(false);
-        outputsLayout = new QHBoxLayout(outputsContainer);
-        outputsLayout->setContentsMargins(0, 0, 0, 0);
-        outputsLayout->setSpacing(6);
-        outputsLayout->addStretch();
-        outputsScroll->setWidget(outputsContainer);
-        outputCol->addWidget(outputsScroll);
-
-        bottomLayout->addLayout(outputCol, 3);
-
-        // Vertical Divider
-        auto *divider = new QFrame(bottomFrame);
-        divider->setFrameShape(QFrame::VLine);
-        divider->setFrameShadow(QFrame::Sunken);
-        bottomLayout->addWidget(divider);
-
-        // Right: Stacked Local / Remote Sliders + Aligned Sync / Stop All
+        // Column 2: Stacked Mixer (Local over Remote + spanning Link toggle)
         auto *mixerGrid = new QGridLayout();
         mixerGrid->setContentsMargins(0, 0, 0, 0);
-        mixerGrid->setHorizontalSpacing(8);
-        mixerGrid->setVerticalSpacing(4);
+        mixerGrid->setHorizontalSpacing(6);
+        mixerGrid->setVerticalSpacing(6);
         mixerGrid->setColumnStretch(1, 1);
 
         localMuteBtn = new QToolButton(bottomFrame);
@@ -1050,61 +1287,88 @@ namespace Soundux::Objects
         localMuteBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         localMuteBtn->setCheckable(true);
         localMuteBtn->setAutoRaise(true);
+        localMuteBtn->setCursor(Qt::PointingHandCursor);
         localMuteBtn->setToolTip(QObject::tr("Click to mute/unmute local playback"));
-        localVolSlider = new QSlider(Qt::Horizontal, bottomFrame);
+        localVolSlider = new VolumeSlider(Qt::Horizontal, bottomFrame);
         localVolSlider->setRange(0, 100);
-        localVolSlider->setMinimumWidth(130);
+        localVolSlider->setMinimumWidth(75);
+        localVolSlider->setCursor(Qt::PointingHandCursor);
         localVolLabel = new QLabel(QStringLiteral("50%"), bottomFrame);
         localVolLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         localVolLabel->setMinimumWidth(36);
-
-        syncVolBtn = new QPushButton(QObject::tr("Sync"), bottomFrame);
-        syncVolBtn->setCheckable(true);
-        syncVolBtn->setToolTip(QObject::tr("Sync local and remote volumes"));
 
         remoteMuteBtn = new QToolButton(bottomFrame);
         remoteMuteBtn->setText(QObject::tr("Remote:"));
         remoteMuteBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
         remoteMuteBtn->setCheckable(true);
         remoteMuteBtn->setAutoRaise(true);
+        remoteMuteBtn->setCursor(Qt::PointingHandCursor);
         remoteMuteBtn->setToolTip(QObject::tr("Click to mute/unmute remote (call) playback"));
-        remoteVolSlider = new QSlider(Qt::Horizontal, bottomFrame);
+        remoteVolSlider = new VolumeSlider(Qt::Horizontal, bottomFrame);
         remoteVolSlider->setRange(0, 100);
-        remoteVolSlider->setMinimumWidth(130);
+        remoteVolSlider->setMinimumWidth(75);
+        remoteVolSlider->setCursor(Qt::PointingHandCursor);
         remoteVolLabel = new QLabel(QStringLiteral("100%"), bottomFrame);
         remoteVolLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         remoteVolLabel->setMinimumWidth(36);
 
-        auto *playbackBtnsRow = new QHBoxLayout();
-        playbackBtnsRow->setContentsMargins(0, 0, 0, 0);
-        playbackBtnsRow->setSpacing(4);
+        const int muteBtnW =
+            std::max(92, std::max(localMuteBtn->sizeHint().width(), remoteMuteBtn->sizeHint().width()) + 14);
+        localMuteBtn->setFixedWidth(muteBtnW);
+        remoteMuteBtn->setFixedWidth(muteBtnW);
 
-        pauseAllBtn = new QPushButton(
-            themeOrStandardIcon(QStringLiteral("media-playback-pause"), QStyle::SP_MediaPause, bottomFrame),
-            QObject::tr("Pause"), bottomFrame);
-        pauseAllBtn->setEnabled(false);
-        pauseAllBtn->setToolTip(QObject::tr("Pause / resume all playing sounds (Space)"));
-
-        stopAllBtn = new QPushButton(
-            themeOrStandardIcon(QStringLiteral("media-playback-stop"), QStyle::SP_MediaStop, bottomFrame),
-            QObject::tr("Stop"), bottomFrame);
-        stopAllBtn->setEnabled(false);
-        stopAllBtn->setToolTip(QObject::tr("Stop all playing sounds"));
-
-        playbackBtnsRow->addWidget(pauseAllBtn);
-        playbackBtnsRow->addWidget(stopAllBtn);
+        syncVolBtn = new QToolButton(bottomFrame);
+        syncVolBtn->setCheckable(true);
+        syncVolBtn->setAutoRaise(true);
+        syncVolBtn->setIconSize(QSize(16, 16));
+        syncVolBtn->setFixedWidth(30);
+        syncVolBtn->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Expanding);
+        syncVolBtn->setCursor(Qt::PointingHandCursor);
+        syncVolBtn->setToolTip(QObject::tr("Sync local and remote volumes"));
 
         mixerGrid->addWidget(localMuteBtn, 0, 0);
         mixerGrid->addWidget(localVolSlider, 0, 1);
         mixerGrid->addWidget(localVolLabel, 0, 2);
-        mixerGrid->addWidget(syncVolBtn, 0, 3);
-
         mixerGrid->addWidget(remoteMuteBtn, 1, 0);
         mixerGrid->addWidget(remoteVolSlider, 1, 1);
         mixerGrid->addWidget(remoteVolLabel, 1, 2);
-        mixerGrid->addLayout(playbackBtnsRow, 1, 3);
+        mixerGrid->addWidget(syncVolBtn, 0, 3, 2, 1);
 
-        bottomLayout->addLayout(mixerGrid, 2);
+        bottomLayout->addLayout(mixerGrid, 1);
+
+        auto *colDivider2 = new QFrame(bottomFrame);
+        colDivider2->setFrameShape(QFrame::VLine);
+        colDivider2->setFrameShadow(QFrame::Sunken);
+        bottomLayout->addWidget(colDivider2);
+
+        // Column 3: Compact Icon-Above-Text Transport Tiles
+        auto *transportRow = new QHBoxLayout();
+        transportRow->setContentsMargins(0, 0, 0, 0);
+        transportRow->setSpacing(6);
+
+        pauseAllBtn = new QToolButton(bottomFrame);
+        pauseAllBtn->setText(QObject::tr("Pause"));
+        pauseAllBtn->setIcon(
+            themeOrStandardIcon(QStringLiteral("media-playback-pause"), QStyle::SP_MediaPause, bottomFrame));
+        pauseAllBtn->setIconSize(QSize(18, 18));
+        pauseAllBtn->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        pauseAllBtn->setFixedSize(52, 52);
+        pauseAllBtn->setEnabled(false);
+        pauseAllBtn->setToolTip(QObject::tr("Pause / resume all playing sounds (Space)"));
+        transportRow->addWidget(pauseAllBtn);
+
+        stopAllBtn = new QToolButton(bottomFrame);
+        stopAllBtn->setText(QObject::tr("Stop"));
+        stopAllBtn->setIcon(
+            themeOrStandardIcon(QStringLiteral("media-playback-stop"), QStyle::SP_MediaStop, bottomFrame));
+        stopAllBtn->setIconSize(QSize(18, 18));
+        stopAllBtn->setToolButtonStyle(Qt::ToolButtonTextUnderIcon);
+        stopAllBtn->setFixedSize(52, 52);
+        stopAllBtn->setEnabled(false);
+        stopAllBtn->setToolTip(QObject::tr("Stop all playing sounds"));
+        transportRow->addWidget(stopAllBtn);
+
+        bottomLayout->addLayout(transportRow);
         mainLayout->addWidget(bottomFrame);
 
         mainWindow->setCentralWidget(central);
@@ -1119,21 +1383,6 @@ namespace Soundux::Objects
             searchEdit->setFocus();
             searchEdit->selectAll();
         });
-        auto *spaceShortcut = new QShortcut(QKeySequence(Qt::Key_Space), mainWindow.get());
-        QObject::connect(spaceShortcut, &QShortcut::activated, mainWindow.get(), [this] {
-            if (!searchEdit->hasFocus())
-            {
-                toggleSoundPlayback();
-                for (const auto &ps : Globals::gAudio.getPlayingSounds())
-                {
-                    if (!isGroupedRemoteSound(ps.id))
-                    {
-                        updatePlayingRowProgress(ps);
-                    }
-                }
-                updateLiveAndPlaybackControls();
-            }
-        });
 
         // ---- Signal Wiring ----
         QObject::connect(searchEdit, &QLineEdit::textChanged, mainWindow.get(), [this] { rebuildSounds(); });
@@ -1142,12 +1391,6 @@ namespace Soundux::Objects
         QObject::connect(sequenceModeCombo, qOverload<int>(&QComboBox::activated), mainWindow.get(), [this](int idx) {
             auto next = Globals::gSettings;
             next.sequenceMode = static_cast<Enums::SequenceMode>(idx);
-            applySettingsFromUi(next);
-        });
-
-        QObject::connect(defaultMicBtn, &QToolButton::toggled, mainWindow.get(), [this](bool checked) {
-            auto next = Globals::gSettings;
-            next.useAsDefaultDevice = checked;
             applySettingsFromUi(next);
         });
 
@@ -1167,7 +1410,7 @@ namespace Soundux::Objects
             next.remoteMuted = muted;
             applySettingsFromUi(next);
         });
-        QObject::connect(pauseAllBtn, &QPushButton::clicked, mainWindow.get(), [this] {
+        QObject::connect(pauseAllBtn, &QToolButton::clicked, mainWindow.get(), [this] {
             toggleSoundPlayback();
             for (const auto &ps : Globals::gAudio.getPlayingSounds())
             {
@@ -1177,6 +1420,7 @@ namespace Soundux::Objects
                 }
             }
             updateLiveAndPlaybackControls();
+            updateMixerStyles();
         });
         QObject::connect(searchEdit, &QLineEdit::returnPressed, mainWindow.get(), [this] {
             if (listTree->topLevelItemCount() > 0)
@@ -1189,7 +1433,24 @@ namespace Soundux::Objects
             }
         });
 
-        QObject::connect(viewModeCombo, qOverload<int>(&QComboBox::activated), mainWindow.get(), [this](int idx) {
+        auto *searchEscShortcut =
+            new QShortcut(QKeySequence(Qt::Key_Escape), searchEdit, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(searchEscShortcut, &QShortcut::activated, searchEdit, [this] {
+            if (!searchEdit->text().isEmpty())
+            {
+                searchEdit->clear();
+            }
+            if (viewStack && viewStack->currentIndex() == 1 && gridList)
+            {
+                gridList->setFocus();
+            }
+            else if (listTree)
+            {
+                listTree->setFocus();
+            }
+        });
+
+        QObject::connect(viewGroup, &QButtonGroup::idClicked, mainWindow.get(), [this](int idx) {
             auto next = Globals::gSettings;
             next.viewMode = static_cast<Enums::ViewMode>(idx);
             applySettingsFromUi(next);
@@ -1458,7 +1719,7 @@ namespace Soundux::Objects
             changeSettings(next);
         });
 
-        QObject::connect(syncVolBtn, &QPushButton::toggled, mainWindow.get(), [this](bool checked) {
+        QObject::connect(syncVolBtn, &QToolButton::toggled, mainWindow.get(), [this](bool checked) {
             auto next = Globals::gSettings;
             next.syncVolumes = checked;
             if (checked)
@@ -1468,9 +1729,10 @@ namespace Soundux::Objects
             applySettingsFromUi(next);
         });
 
-        QObject::connect(stopAllBtn, &QPushButton::clicked, mainWindow.get(), [this] {
+        QObject::connect(stopAllBtn, &QToolButton::clicked, mainWindow.get(), [this] {
             stopSounds();
             clearPlayingRows();
+            syncPassthroughRows();
         });
     }
 
@@ -1486,7 +1748,7 @@ namespace Soundux::Objects
 
         app->setQuitOnLastWindowClosed(false);
         trayMenu = new QMenu(mainWindow.get());
-        trayShowHideAction = trayMenu->addAction(QObject::tr("Show Soundux"), [this] {
+        trayShowHideAction = trayMenu->addAction(QObject::tr("Show Cuewire"), [this] {
             if (!mainWindow)
             {
                 return;
@@ -1528,7 +1790,7 @@ namespace Soundux::Objects
         trayMenu->addAction(QObject::tr("Quit"), [this] { app->quit(); });
 
         trayIcon = new QSystemTrayIcon(loadAppIcon(), mainWindow.get());
-        trayIcon->setToolTip(QStringLiteral("Soundux"));
+        trayIcon->setToolTip(QStringLiteral("Cuewire"));
         trayIcon->setContextMenu(trayMenu);
         QObject::connect(trayIcon, &QSystemTrayIcon::activated, mainWindow.get(),
                          [this](QSystemTrayIcon::ActivationReason reason) {
@@ -1621,7 +1883,7 @@ namespace Soundux::Objects
 
     void QtWindow::refreshAudioApps(bool force)
     {
-        if (shuttingDown || !outputsLayout)
+        if (shuttingDown || !outputTargetBtn || !outputTargetMenu)
         {
             return;
         }
@@ -1637,7 +1899,8 @@ namespace Soundux::Objects
         {
             signature << "s:" << sel << ';';
         }
-        signature << "d:" << Globals::gSettings.useAsDefaultDevice << ';';
+        signature << "d:" << Globals::gSettings.useAsDefaultDevice << ";m:" << Globals::gSettings.allowMultipleOutputs
+                  << ';';
 
         auto nextSig = signature.str();
         if (!force && nextSig == audioAppSignature)
@@ -1690,92 +1953,198 @@ namespace Soundux::Objects
             }
         }
 
-        // Clear existing output buttons
-        while (QLayoutItem *child = outputsLayout->takeAt(0))
-        {
-            if (auto *w = child->widget())
-            {
-                w->deleteLater();
-            }
-            delete child;
-        }
+        auto escapeMnemonic = [](QString s) {
+            return s.replace(QLatin1Char('&'), QStringLiteral("&&"));
+        };
+        const QIcon micIcon =
+            themeOrStandardIcon(QStringLiteral("audio-input-microphone"), QStyle::SP_MediaVolume, outputTargetBtn);
 
         outputsHeaderLabel->setText(QObject::tr("Output:"));
 
-        if (outputs.empty())
+        if (Globals::gSettings.useAsDefaultDevice)
         {
-            auto *emptyLbl = new QLabel(Globals::gSettings.useAsDefaultDevice
-                                            ? QObject::tr("Routing via soundux_sink.monitor")
-                                            : QObject::tr("No recording applications detected"),
-                                        outputsContainer);
-            emptyLbl->setEnabled(false);
-            outputsLayout->addWidget(emptyLbl);
+            outputTargetBtn->setIcon(micIcon);
+            outputTargetBtn->setText(escapeMnemonic(QObject::tr("Default Mic (All Apps)")));
+            outputTargetBtn->setToolTip(
+                QObject::tr("Routing audio through Cuewire as default microphone (all voice apps)"));
+        }
+        else if (Globals::gSettings.outputs.empty())
+        {
+            outputTargetBtn->setIcon(micIcon);
+            const QString label =
+                outputs.empty() ? QObject::tr("No Apps Detected") : QObject::tr("No Output App");
+            outputTargetBtn->setText(escapeMnemonic(label));
+            outputTargetBtn->setToolTip(
+                outputs.empty() ? QObject::tr("No recording applications detected")
+                                : QObject::tr("Click to select a recording application or Default Mic"));
+        }
+        else if (Globals::gSettings.outputs.size() == 1)
+        {
+            const auto &selId = Globals::gSettings.outputs.front();
+            auto found = std::find_if(outputs.begin(), outputs.end(),
+                                      [&](const auto &o) { return o->application == selId; });
+            QString fullName = QString::fromStdString(selId);
+            QIcon appIcon = micIcon;
+            if (found != outputs.end())
+            {
+                appIcon = iconFromSpec((*found)->appIcon);
+                if (appIcon.isNull())
+                {
+                    appIcon = micIcon;
+                }
+                fullName = QString::fromStdString((*found)->name);
+                if (!(*found)->isActive)
+                {
+                    fullName += QObject::tr(" (offline)");
+                }
+            }
+            outputTargetBtn->setIcon(appIcon);
+            const QString elided = outputTargetBtn->fontMetrics().elidedText(fullName, Qt::ElideRight, 130);
+            outputTargetBtn->setText(escapeMnemonic(elided));
+            outputTargetBtn->setToolTip(fullName);
         }
         else
         {
-            for (const auto &output : outputs)
+            outputTargetBtn->setIcon(micIcon);
+            outputTargetBtn->setText(
+                QObject::tr("%1 Apps Selected").arg(Globals::gSettings.outputs.size()));
+            QStringList names;
+            for (const auto &selId : Globals::gSettings.outputs)
             {
-                const auto appId = output->application;
-                const bool selected = std::find(Globals::gSettings.outputs.begin(), Globals::gSettings.outputs.end(),
-                                                appId) != Globals::gSettings.outputs.end();
+                auto found = std::find_if(outputs.begin(), outputs.end(),
+                                          [&](const auto &o) { return o->application == selId; });
+                names.append(found != outputs.end() ? QString::fromStdString((*found)->name)
+                                                    : QString::fromStdString(selId));
+            }
+            outputTargetBtn->setToolTip(names.join(QStringLiteral("\n")));
+        }
 
-                QString label = QString::fromStdString(output->name);
-                if (!output->isActive)
-                {
-                    label += QObject::tr(" (offline)");
-                }
+        if (!outputTargetMenu->isVisible())
+        {
+            outputTargetMenu->clear();
+            outputTargetMenu->setToolTipsVisible(true);
 
-                auto *btn = new QPushButton(iconFromSpec(output->appIcon), label, outputsContainer);
-                btn->setCheckable(true);
-                btn->setChecked(selected);
-                btn->setEnabled(!Globals::gSettings.useAsDefaultDevice);
-                if (Globals::gSettings.useAsDefaultDevice)
-                {
-                    btn->setToolTip(QObject::tr("Uncheck 'Default Mic' above to select individual apps"));
-                }
-                else if (!output->isActive)
-                {
-                    QFont f = btn->font();
-                    f.setItalic(true);
-                    btn->setFont(f);
-                    btn->setToolTip(QObject::tr("Remembered application (currently offline)"));
-                }
+            auto *defaultMicAct =
+                outputTargetMenu->addAction(micIcon, escapeMnemonic(QObject::tr("Default Mic (All Voice Apps)")));
+            defaultMicAct->setData(QStringLiteral("__default_mic__"));
+            defaultMicAct->setCheckable(true);
+            defaultMicAct->setChecked(Globals::gSettings.useAsDefaultDevice);
+            defaultMicAct->setToolTip(
+                QObject::tr("Expose Cuewire as default microphone to all voice applications"));
+            QObject::connect(defaultMicAct, &QAction::triggered, mainWindow.get(), [this](bool checked) {
+                auto next = Globals::gSettings;
+                next.useAsDefaultDevice = checked;
+                applySettingsFromUi(next);
+            });
 
-                QObject::connect(btn, &QPushButton::clicked, mainWindow.get(), [this, appId](bool checked) {
-                    auto next = Globals::gSettings;
-                    auto it = std::find(next.outputs.begin(), next.outputs.end(), appId);
-                    if (!checked && it != next.outputs.end())
+            outputTargetMenu->addSeparator();
+
+            if (outputs.empty())
+            {
+                auto *emptyAct = outputTargetMenu->addAction(QObject::tr("No recording applications detected"));
+                emptyAct->setEnabled(false);
+            }
+            else
+            {
+                for (const auto &output : outputs)
+                {
+                    const auto appId = output->application;
+                    const bool selected = std::find(Globals::gSettings.outputs.begin(),
+                                                    Globals::gSettings.outputs.end(),
+                                                    appId) != Globals::gSettings.outputs.end();
+
+                    QString label = QString::fromStdString(output->name);
+                    if (!output->isActive)
                     {
-                        next.outputs.erase(it);
+                        label += QObject::tr(" (offline)");
                     }
-                    else if (checked && it == next.outputs.end())
+
+                    auto *appAct = outputTargetMenu->addAction(iconFromSpec(output->appIcon), escapeMnemonic(label));
+                    appAct->setData(QString::fromStdString(appId));
+                    appAct->setCheckable(true);
+                    appAct->setChecked(!Globals::gSettings.useAsDefaultDevice && selected);
+                    if (!output->isActive)
                     {
-                        if (!next.allowMultipleOutputs)
+                        QFont f = appAct->font();
+                        f.setItalic(true);
+                        appAct->setFont(f);
+                        appAct->setToolTip(QObject::tr("Remembered application (currently offline)"));
+                    }
+
+                    QObject::connect(appAct, &QAction::triggered, mainWindow.get(), [this, appId](bool checked) {
+                        auto next = Globals::gSettings;
+                        if (next.useAsDefaultDevice)
                         {
-                            next.outputs.clear();
+                            next.useAsDefaultDevice = false;
+                            next.outputs = {appId};
+                            userDeselectedAllOutputs = false;
+                            applySettingsFromUi(next);
+                            return;
                         }
-                        next.outputs.emplace_back(appId);
-                    }
-                    if (!checked && next.outputs.empty())
-                    {
-                        userDeselectedAllOutputs = true;
-                    }
-                    else if (checked)
-                    {
-                        userDeselectedAllOutputs = false;
-                    }
-                    applySettingsFromUi(next);
-                });
 
-                outputsLayout->addWidget(btn);
+                        auto it = std::find(next.outputs.begin(), next.outputs.end(), appId);
+                        if (!checked && it != next.outputs.end())
+                        {
+                            next.outputs.erase(it);
+                        }
+                        else if (checked && it == next.outputs.end())
+                        {
+                            if (!next.allowMultipleOutputs)
+                            {
+                                next.outputs.clear();
+                            }
+                            next.outputs.emplace_back(appId);
+                        }
+                        if (!checked && next.outputs.empty())
+                        {
+                            userDeselectedAllOutputs = true;
+                        }
+                        else if (checked)
+                        {
+                            userDeselectedAllOutputs = false;
+                        }
+                        applySettingsFromUi(next);
+                    });
+                }
+            }
+
+            outputTargetMenu->addSeparator();
+            auto *refreshAct = outputTargetMenu->addAction(
+                themeOrStandardIcon(QStringLiteral("view-refresh"), QStyle::SP_BrowserReload, outputTargetMenu),
+                QObject::tr("Refresh Applications"));
+            QObject::connect(refreshAct, &QAction::triggered, mainWindow.get(), [this] {
+                QTimer::singleShot(0, outputTargetMenu, [this] { refreshAudioApps(true); });
+            });
+        }
+        else
+        {
+            for (QAction *act : outputTargetMenu->actions())
+            {
+                if (!act || !act->isCheckable())
+                {
+                    continue;
+                }
+                const QString id = act->data().toString();
+                if (id == QStringLiteral("__default_mic__"))
+                {
+                    act->setChecked(Globals::gSettings.useAsDefaultDevice);
+                }
+                else
+                {
+                    const std::string appId = id.toStdString();
+                    const bool selected = std::find(Globals::gSettings.outputs.begin(),
+                                                    Globals::gSettings.outputs.end(),
+                                                    appId) != Globals::gSettings.outputs.end();
+                    act->setChecked(!Globals::gSettings.useAsDefaultDevice && selected);
+                }
             }
         }
-        outputsLayout->addStretch();
 
         if (passthroughDialog && passthroughDialog->isVisible())
         {
             passthroughDialog->refreshList();
         }
+        syncPassthroughRows();
     }
 
     void QtWindow::checkVersionAsync()
@@ -1986,6 +2355,7 @@ namespace Soundux::Objects
             item->setText(2, volText);
             item->setText(3, sound.isFavorite ? QStringLiteral("★") : QStringLiteral("☆"));
             item->setTextAlignment(3, Qt::AlignCenter);
+            item->setSizeHint(0, QSize(0, 28));
             const QString tip = buildTooltip(sound, hk);
             for (int c = 0; c < 4; ++c)
             {
@@ -1997,13 +2367,13 @@ namespace Soundux::Objects
         // Populate grid / launchpad view
         gridList->clear();
         const bool isLaunchpad = Globals::gSettings.viewMode == Enums::ViewMode::EmulatedLaunchpad;
-        gridList->setGridSize(isLaunchpad ? QSize(118, 92) : QSize(188, 72));
+        gridList->setGridSize(isLaunchpad ? QSize(124, 96) : QSize(196, 80));
         gridList->setIconSize(QSize(20, 20));
         for (const auto &sound : sounds)
         {
             const auto hk = Globals::gHotKeys.getKeySequence(sound.hotkeys);
             const bool isTrimmed = sound.startMs.has_value() || sound.endMs.has_value();
-            QString text = QString::fromStdString(sound.name);
+            QString text = (sound.isFavorite ? QStringLiteral("★ ") : QString()) + QString::fromStdString(sound.name);
             if (isTrimmed)
             {
                 text += QStringLiteral(" ✂");
@@ -2021,12 +2391,8 @@ namespace Soundux::Objects
             auto *item = new QListWidgetItem(text, gridList);
             item->setData(Qt::UserRole, static_cast<unsigned int>(sound.id));
             item->setTextAlignment(isLaunchpad ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter));
-            item->setSizeHint(isLaunchpad ? QSize(110, 84) : QSize(180, 64));
+            item->setSizeHint(isLaunchpad ? QSize(116, 88) : QSize(188, 72));
             item->setToolTip(buildTooltip(sound, hk));
-            if (sound.isFavorite)
-            {
-                item->setIcon(QIcon::fromTheme(QStringLiteral("starred")));
-            }
         }
 
         if (sounds.empty())
@@ -2217,6 +2583,11 @@ namespace Soundux::Objects
 
         const QIcon playIcon =
             themeOrStandardIcon(QStringLiteral("media-playback-start"), QStyle::SP_MediaPlay, mainWindow.get());
+        QColor activeBg = mainWindow->palette().color(QPalette::Highlight);
+        activeBg.setAlpha(45);
+        const QBrush listActiveBrush(activeBg);
+        activeBg.setAlpha(55);
+        const QBrush gridActiveBrush(activeBg);
 
         for (int i = 0; i < listTree->topLevelItemCount(); ++i)
         {
@@ -2226,6 +2597,10 @@ namespace Soundux::Objects
             QFont f = item->font(0);
             f.setBold(active);
             item->setFont(0, f);
+            for (int col = 0; col < 4; ++col)
+            {
+                item->setBackground(col, active ? listActiveBrush : QBrush());
+            }
         }
 
         for (int i = 0; i < gridList->count(); ++i)
@@ -2235,18 +2610,8 @@ namespace Soundux::Objects
             QFont f = item->font();
             f.setBold(active);
             item->setFont(f);
-            if (active)
-            {
-                item->setIcon(playIcon);
-            }
-            else if (auto s = Globals::gData.getSound(item->data(Qt::UserRole).toUInt()); s && s->get().isFavorite)
-            {
-                item->setIcon(QIcon::fromTheme(QStringLiteral("starred")));
-            }
-            else
-            {
-                item->setIcon(QIcon());
-            }
+            item->setIcon(active ? playIcon : QIcon());
+            item->setBackground(active ? gridActiveBrush : QBrush());
         }
     }
 
@@ -2260,14 +2625,17 @@ namespace Soundux::Objects
             w->blockSignals(old);
         };
 
-        blockAndSet(viewModeCombo, [&] { viewModeCombo->setCurrentIndex(static_cast<int>(s.viewMode)); });
+        if (viewListBtn && viewGridBtn && viewPadBtn)
+        {
+            blockAndSet(viewListBtn, [&] { viewListBtn->setChecked(s.viewMode == Enums::ViewMode::List); });
+            blockAndSet(viewGridBtn, [&] { viewGridBtn->setChecked(s.viewMode == Enums::ViewMode::Grid); });
+            blockAndSet(viewPadBtn, [&] {
+                viewPadBtn->setChecked(s.viewMode == Enums::ViewMode::EmulatedLaunchpad);
+            });
+        }
         if (sequenceModeCombo)
         {
             blockAndSet(sequenceModeCombo, [&] { sequenceModeCombo->setCurrentIndex(static_cast<int>(s.sequenceMode)); });
-        }
-        if (defaultMicBtn)
-        {
-            blockAndSet(defaultMicBtn, [&] { defaultMicBtn->setChecked(s.useAsDefaultDevice); });
         }
         if (routingModeCombo)
         {
@@ -2288,16 +2656,36 @@ namespace Soundux::Objects
                     s.localMuted ? QStyle::SP_MediaVolumeMuted : QStyle::SP_MediaVolume, mainWindow.get()));
             });
         }
+        const QColor mutedIconCol =
+            mainWindow->palette().color(QPalette::Window).lightness() < 128 ? QColor(QStringLiteral("#7f868d"))
+                                                                            : QColor(QStringLiteral("#6e757c"));
         if (remoteMuteBtn)
         {
             blockAndSet(remoteMuteBtn, [&] {
                 remoteMuteBtn->setChecked(s.remoteMuted);
-                remoteMuteBtn->setIcon(themeOrStandardIcon(
-                    s.remoteMuted ? QStringLiteral("audio-volume-muted") : QStringLiteral("audio-input-microphone"),
-                    s.remoteMuted ? QStyle::SP_MediaVolumeMuted : QStyle::SP_MediaVolume, mainWindow.get()));
+                QIcon icon;
+                if (s.remoteMuted)
+                {
+                    icon = QIcon::fromTheme(QStringLiteral("microphone-sensitivity-muted"));
+                    if (icon.isNull())
+                    {
+                        icon = QIcon::fromTheme(QStringLiteral("audio-input-microphone-muted"));
+                    }
+                    if (icon.isNull())
+                    {
+                        icon = makeMutedMicIcon(mutedIconCol);
+                    }
+                }
+                else
+                {
+                    icon = themeOrStandardIcon(QStringLiteral("audio-input-microphone"), QStyle::SP_MediaVolume,
+                                               mainWindow.get());
+                }
+                remoteMuteBtn->setIcon(icon);
             });
         }
         updateLiveAndPlaybackControls();
+        updateMixerStyles();
 
         if (!Globals::gData.isOnFavorites && !Globals::gData.getTabs().empty())
         {
@@ -2364,6 +2752,7 @@ namespace Soundux::Objects
                 addOrUpdatePlayingRow(*ps);
             }
         });
+        menu.addSeparator();
         menu.addAction(QIcon::fromTheme(QStringLiteral("starred")),
                        sound.isFavorite ? QObject::tr("Remove from Favorites") : QObject::tr("Add to Favorites"),
                        [this, soundId, fav = sound.isFavorite] {
@@ -2387,6 +2776,7 @@ namespace Soundux::Objects
             }
         });
         menu.addAction(QObject::tr("Trim / Clip Editor..."), [this, sound] { openTrimDialog(sound); });
+        menu.addSeparator();
         menu.addAction(QObject::tr("Rename..."), [this, sound] {
             bool ok = false;
             const QString nextName =
@@ -2513,13 +2903,15 @@ namespace Soundux::Objects
         {
             rowTitle += QObject::tr(" [Mic Only]");
         }
-        row.nameLabel = new QLabel(rowTitle, row.container);
+        row.nameLabel = new QLabel(row.container->fontMetrics().elidedText(rowTitle, Qt::ElideRight, 232), row.container);
         row.nameLabel->setMinimumWidth(140);
         row.nameLabel->setMaximumWidth(240);
+        row.nameLabel->setToolTip(rowTitle);
 
-        row.seekSlider = new QSlider(Qt::Horizontal, row.container);
+        row.seekSlider = new VolumeSlider(Qt::Horizontal, row.container);
         row.seekSlider->setRange(0, static_cast<int>(std::max<std::uint64_t>(1, sound.lengthInMs)));
         row.seekSlider->setValue(static_cast<int>(sound.readInMs.load()));
+        row.seekSlider->setCursor(Qt::PointingHandCursor);
 
         row.timeLabel = new QLabel(
             QStringLiteral("%1 / %2").arg(formatMs(sound.readInMs.load()), formatMs(sound.lengthInMs)), row.container);
@@ -2565,7 +2957,7 @@ namespace Soundux::Objects
             }
         });
 
-        QObject::connect(row.seekSlider, &QSlider::sliderMoved, row.container, [this, playingId](int ms) {
+        QObject::connect(row.seekSlider, &QSlider::valueChanged, row.container, [this, playingId](int ms) {
             if (auto ps = seekSound(playingId, static_cast<std::uint64_t>(std::max(0, ms))))
             {
                 updatePlayingRowProgress(*ps);
@@ -2591,6 +2983,7 @@ namespace Soundux::Objects
         playingFrame->setVisible(true);
         updateStopAllButton();
         updateLiveAndPlaybackControls();
+        updateMixerStyles();
         updateSoundPlayingIndicators();
     }
 
@@ -2602,7 +2995,9 @@ namespace Soundux::Objects
             return;
         }
         auto &row = it->second;
-        row.paused = sound.paused.load();
+        const bool nextPaused = sound.paused.load();
+        const bool pauseChanged = (row.paused != nextPaused);
+        row.paused = nextPaused;
         row.repeat = sound.repeat.load();
 
         row.pauseBtn->setIcon(themeOrStandardIcon(
@@ -2622,7 +3017,11 @@ namespace Soundux::Objects
         const bool oldRep = row.repeatBtn->blockSignals(true);
         row.repeatBtn->setChecked(row.repeat);
         row.repeatBtn->blockSignals(oldRep);
-        updateLiveAndPlaybackControls();
+        if (pauseChanged)
+        {
+            updateLiveAndPlaybackControls();
+            updateMixerStyles();
+        }
     }
 
     void QtWindow::removePlayingRow(std::uint32_t playingId)
@@ -2638,9 +3037,10 @@ namespace Soundux::Objects
             it->second.container->deleteLater();
         }
         playingRows.erase(it);
-        playingFrame->setVisible(!playingRows.empty());
+        playingFrame->setVisible(!playingRows.empty() || !passthroughRows.empty());
         updateStopAllButton();
         updateLiveAndPlaybackControls();
+        updateMixerStyles();
         updateSoundPlayingIndicators();
     }
 
@@ -2655,17 +3055,200 @@ namespace Soundux::Objects
             }
         }
         playingRows.clear();
-        playingFrame->setVisible(false);
+        syncPassthroughRows();
+        updateSoundPlayingIndicators();
+    }
+
+    void QtWindow::syncPassthroughRows()
+    {
+        if (shuttingDown || !playingFrame || !playingLayout)
+        {
+            return;
+        }
+
+        const auto active = Globals::gAudioBackend ? Globals::gAudioBackend->currentlyPassedThrough()
+                                                   : std::set<std::string>{};
+
+        for (auto it = passthroughRows.begin(); it != passthroughRows.end();)
+        {
+            if (active.count(it->first) == 0)
+            {
+                if (it->second.container)
+                {
+                    playingLayout->removeWidget(it->second.container);
+                    it->second.container->deleteLater();
+                }
+                it = passthroughRows.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+
+        std::vector<std::shared_ptr<IconPlaybackApp>> apps;
+        const bool needLookup = std::any_of(active.begin(), active.end(),
+                                            [&](const std::string &appId) { return passthroughRows.count(appId) == 0; });
+        if (needLookup)
+        {
+            apps = getPlayback();
+        }
+
+        for (const auto &appId : active)
+        {
+            if (passthroughRows.count(appId) > 0)
+            {
+                continue;
+            }
+
+            QString displayName = QString::fromStdString(appId);
+            QIcon appIcon;
+            for (const auto &app : apps)
+            {
+                if (app && app->application == appId)
+                {
+                    displayName = QString::fromStdString(app->name);
+                    appIcon = iconFromSpec(app->appIcon);
+                    break;
+                }
+            }
+
+            PassthroughRow row;
+            row.container = new QWidget(playingFrame);
+            auto *h = new QHBoxLayout(row.container);
+            h->setContentsMargins(0, 0, 0, 0);
+            h->setSpacing(6);
+
+            const bool supportsGain = Globals::gAudioBackend && Globals::gAudioBackend->supportsPassthroughGain();
+
+            const QString elidedTitle =
+                row.container->fontMetrics().elidedText(displayName, Qt::ElideRight, 175);
+            row.nameLabel = new QLabel(elidedTitle, row.container);
+            row.nameLabel->setMinimumWidth(90);
+            row.nameLabel->setMaximumWidth(185);
+            row.nameLabel->setToolTip(displayName + QObject::tr(" (App Passthrough)"));
+
+            row.badgeLabel = new QLabel(QObject::tr("PASSTHROUGH"), row.container);
+            QFont badgeFont = row.badgeLabel->font();
+            badgeFont.setPointSize(std::max(7, badgeFont.pointSize() - 2));
+            badgeFont.setBold(true);
+            row.badgeLabel->setFont(badgeFont);
+
+            auto *stopBtn = new QToolButton(row.container);
+            stopBtn->setIcon(themeOrStandardIcon(QStringLiteral("media-playback-stop"),
+                                                 QStyle::SP_MediaStop, row.container));
+            stopBtn->setToolTip(QObject::tr("Stop passthrough"));
+
+            if (supportsGain)
+            {
+                row.pauseBtn = new QToolButton(row.container);
+                row.pauseBtn->setIcon(themeOrStandardIcon(QStringLiteral("media-playback-pause"),
+                                                          QStyle::SP_MediaPause, row.container));
+                row.pauseBtn->setToolTip(QObject::tr("Pause / resume passthrough"));
+
+                row.volIconLabel = new QLabel(row.container);
+                row.volIconLabel->setPixmap(
+                    themeOrStandardIcon(QStringLiteral("audio-volume-high"), QStyle::SP_MediaVolume, row.container)
+                        .pixmap(14, 14));
+                row.volIconLabel->setToolTip(QObject::tr("Passthrough gain"));
+
+                row.volumeSlider = new VolumeSlider(Qt::Horizontal, row.container);
+                row.volumeSlider->setRange(0, 100);
+                row.volumeSlider->setValue(row.volume);
+                row.volumeSlider->setCursor(Qt::PointingHandCursor);
+                row.volumeSlider->setToolTip(QObject::tr("Passthrough volume"));
+
+                row.volumeLabel = new QLabel(QStringLiteral("100%"), row.container);
+                row.volumeLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+                row.volumeLabel->setMinimumWidth(38);
+
+                h->addWidget(row.pauseBtn);
+                if (!appIcon.isNull())
+                {
+                    row.iconLabel = new QLabel(row.container);
+                    row.iconLabel->setPixmap(appIcon.pixmap(16, 16));
+                    h->addWidget(row.iconLabel);
+                }
+                h->addWidget(row.nameLabel);
+                h->addWidget(row.badgeLabel);
+                h->addWidget(row.volIconLabel);
+                h->addWidget(row.volumeSlider, 1);
+                h->addWidget(row.volumeLabel);
+                h->addWidget(stopBtn);
+
+                QObject::connect(row.pauseBtn, &QToolButton::clicked, row.container, [this, appId] {
+                    auto it = passthroughRows.find(appId);
+                    if (it == passthroughRows.end())
+                    {
+                        return;
+                    }
+                    it->second.paused = !it->second.paused;
+                    if (Globals::gAudioBackend)
+                    {
+                        Globals::gAudioBackend->setPassthroughMuted(appId, it->second.paused);
+                    }
+                    it->second.pauseBtn->setIcon(themeOrStandardIcon(
+                        it->second.paused ? QStringLiteral("media-playback-start")
+                                          : QStringLiteral("media-playback-pause"),
+                        it->second.paused ? QStyle::SP_MediaPlay : QStyle::SP_MediaPause, it->second.container));
+                    updateMixerStyles();
+                });
+
+                QObject::connect(row.volumeSlider, &QSlider::valueChanged, row.container, [this, appId](int val) {
+                    auto it = passthroughRows.find(appId);
+                    if (it == passthroughRows.end())
+                    {
+                        return;
+                    }
+                    it->second.volume = val;
+                    it->second.volumeLabel->setText(QString::number(val) + QLatin1Char('%'));
+                    if (Globals::gAudioBackend)
+                    {
+                        Globals::gAudioBackend->setPassthroughVolume(appId, static_cast<float>(val) / 100.0f);
+                    }
+                });
+            }
+            else
+            {
+                if (!appIcon.isNull())
+                {
+                    row.iconLabel = new QLabel(row.container);
+                    row.iconLabel->setPixmap(appIcon.pixmap(16, 16));
+                    h->addWidget(row.iconLabel);
+                }
+                h->addWidget(row.nameLabel);
+                h->addWidget(row.badgeLabel);
+                auto *activeLbl = new QLabel(QObject::tr("Active"), row.container);
+                activeLbl->setEnabled(false);
+                h->addStretch(1);
+                h->addWidget(activeLbl);
+                h->addWidget(stopBtn);
+            }
+
+            QObject::connect(stopBtn, &QToolButton::clicked, row.container, [this, appId] {
+                stopPassthrough(appId);
+                syncPassthroughRows();
+                if (passthroughDialog && passthroughDialog->isVisible())
+                {
+                    passthroughDialog->refreshList();
+                }
+            });
+
+            playingLayout->addWidget(row.container);
+            passthroughRows.emplace(appId, row);
+        }
+
+        playingFrame->setVisible(!playingRows.empty() || !passthroughRows.empty());
         updateStopAllButton();
         updateLiveAndPlaybackControls();
-        updateSoundPlayingIndicators();
+        updateMixerStyles();
     }
 
     void QtWindow::updateStopAllButton()
     {
         if (stopAllBtn)
         {
-            stopAllBtn->setEnabled(!playingRows.empty());
+            stopAllBtn->setEnabled(!playingRows.empty() || !passthroughRows.empty());
         }
         if (pauseAllBtn)
         {
@@ -2675,20 +3258,14 @@ namespace Soundux::Objects
 
     void QtWindow::updateLiveAndPlaybackControls()
     {
-        bool anyUnpaused = false;
-        bool anyRemoteLive = false;
         bool allPaused = !playingRows.empty();
 
         for (const auto &[id, row] : playingRows)
         {
             if (!row.paused)
             {
-                anyUnpaused = true;
                 allPaused = false;
-                if (!row.isLocalOnly)
-                {
-                    anyRemoteLive = true;
-                }
+                break;
             }
         }
 
@@ -2700,29 +3277,146 @@ namespace Soundux::Objects
                 allPaused ? QStringLiteral("media-playback-start") : QStringLiteral("media-playback-pause"),
                 allPaused ? QStyle::SP_MediaPlay : QStyle::SP_MediaPause, mainWindow.get()));
         }
+    }
 
-        if (liveStatusLabel)
+    void QtWindow::updateMixerStyles()
+    {
+        if (!mainWindow || !localVolSlider || !remoteVolSlider || !syncVolBtn || !localMuteBtn || !remoteMuteBtn ||
+            !localVolLabel || !remoteVolLabel)
         {
-            if (playingRows.empty())
+            return;
+        }
+
+        const auto &s = Globals::gSettings;
+        const QPalette pal = mainWindow->palette();
+        const bool dark = pal.color(QPalette::Window).lightness() < 128;
+        const QColor accent = pal.color(QPalette::Highlight);
+        const QColor textCol = pal.color(QPalette::WindowText);
+        const QColor trackBg = dark ? QColor(QStringLiteral("#35393e")) : pal.color(QPalette::Mid).lighter(115);
+        const QColor mutedFill = dark ? QColor(QStringLiteral("#5c636b")) : QColor(QStringLiteral("#9aa1a8"));
+        const QColor handleBg = dark ? QColor(QStringLiteral("#eff0f1")) : QColor(QStringLiteral("#ffffff"));
+        const QColor mutedText = dark ? QColor(QStringLiteral("#7f868d")) : QColor(QStringLiteral("#6e757c"));
+        const QColor midBorder = dark ? QColor(QStringLiteral("#3f444a")) : pal.color(QPalette::Mid);
+
+        const QColor passthroughAccent =
+            dark ? QColor(QStringLiteral("#1abc9c")) : QColor(QStringLiteral("#128f76"));
+        auto styleSliderWithAccent = [&](QSlider *slider, bool muted, const QColor &fillAccent) {
+            const QString fillCol = (muted ? mutedFill : fillAccent).name(QColor::HexRgb);
+            const QString trackCol = trackBg.name(QColor::HexRgb);
+            const QString handleCol = handleBg.name(QColor::HexRgb);
+            slider->setStyleSheet(QStringLiteral(
+                "QSlider::groove:horizontal { height: 6px; background: %1; border-radius: 3px; }"
+                "QSlider::sub-page:horizontal { height: 6px; background: %2; border-radius: 3px; }"
+                "QSlider::add-page:horizontal { height: 6px; background: %1; border-radius: 3px; }"
+                "QSlider::handle:horizontal { width: 14px; height: 14px; margin: -4px 0; border-radius: 7px; "
+                "background: %3; border: 2px solid %2; }")
+                                      .arg(trackCol, fillCol, handleCol));
+        };
+        auto styleSlider = [&](QSlider *slider, bool muted) {
+            styleSliderWithAccent(slider, muted, accent);
+        };
+
+        auto styleMuteButton = [&](QToolButton *btn, QLabel *pctLbl, bool muted) {
+            if (muted)
             {
-                liveStatusLabel->setText(QObject::tr("Idle"));
-                liveStatusLabel->setStyleSheet(QString());
-            }
-            else if (anyRemoteLive)
-            {
-                liveStatusLabel->setText(QObject::tr("● Live"));
-                liveStatusLabel->setStyleSheet(QStringLiteral("color: #2e8b57; font-weight: bold;"));
-            }
-            else if (anyUnpaused)
-            {
-                liveStatusLabel->setText(QObject::tr("● Local"));
-                liveStatusLabel->setStyleSheet(QStringLiteral("font-weight: bold;"));
+                btn->setStyleSheet(QStringLiteral(
+                    "QToolButton { color: %1; text-decoration: line-through; "
+                    "background: rgba(218, 68, 83, 0.16); border: 1px solid rgba(218, 68, 83, 0.45); "
+                    "border-radius: 4px; padding: 3px 6px; }")
+                                       .arg(mutedText.name(QColor::HexRgb)));
+                pctLbl->setStyleSheet(QStringLiteral("color: %1;").arg(mutedText.name(QColor::HexRgb)));
             }
             else
             {
-                liveStatusLabel->setText(QObject::tr("❚❚ Paused"));
-                liveStatusLabel->setStyleSheet(QString());
+                btn->setStyleSheet(QStringLiteral(
+                    "QToolButton { color: %1; background: transparent; border: 1px solid transparent; "
+                    "border-radius: 4px; padding: 3px 6px; }"
+                    "QToolButton:hover { background: rgba(128, 128, 128, 0.14); }")
+                                       .arg(textCol.name(QColor::HexRgb)));
+                pctLbl->setStyleSheet(QStringLiteral("color: %1;").arg(textCol.name(QColor::HexRgb)));
             }
+        };
+
+        styleSlider(localVolSlider, s.localMuted);
+        styleSlider(remoteVolSlider, s.remoteMuted);
+        styleMuteButton(localMuteBtn, localVolLabel, s.localMuted);
+        styleMuteButton(remoteMuteBtn, remoteVolLabel, s.remoteMuted);
+        if (s.remoteMuted)
+        {
+            QIcon rmIcon = QIcon::fromTheme(QStringLiteral("microphone-sensitivity-muted"));
+            if (rmIcon.isNull())
+            {
+                rmIcon = QIcon::fromTheme(QStringLiteral("audio-input-microphone-muted"));
+            }
+            if (rmIcon.isNull())
+            {
+                rmIcon = makeMutedMicIcon(mutedText);
+            }
+            remoteMuteBtn->setIcon(rmIcon);
+        }
+
+        for (auto &[id, row] : playingRows)
+        {
+            if (row.seekSlider)
+            {
+                styleSlider(row.seekSlider, row.paused);
+            }
+        }
+        for (auto &[appId, row] : passthroughRows)
+        {
+            if (row.volumeSlider)
+            {
+                styleSliderWithAccent(row.volumeSlider, row.paused, passthroughAccent);
+            }
+            if (row.badgeLabel)
+            {
+                if (row.paused)
+                {
+                    row.badgeLabel->setStyleSheet(QStringLiteral(
+                        "QLabel { color: %1; background: rgba(128, 128, 128, 0.14); border: 1px solid %2; "
+                        "border-radius: 4px; padding: 1px 5px; }")
+                                                      .arg(mutedText.name(QColor::HexRgb), midBorder.name(QColor::HexRgb)));
+                }
+                else
+                {
+                    row.badgeLabel->setStyleSheet(QStringLiteral(
+                        "QLabel { color: %1; background: rgba(%2, %3, %4, 0.16); border: 1px solid %1; "
+                        "border-radius: 4px; padding: 1px 5px; }")
+                                                      .arg(passthroughAccent.name(QColor::HexRgb))
+                                                      .arg(passthroughAccent.red())
+                                                      .arg(passthroughAccent.green())
+                                                      .arg(passthroughAccent.blue()));
+                }
+            }
+            if (row.volumeLabel)
+            {
+                row.volumeLabel->setStyleSheet(
+                    QStringLiteral("color: %1;").arg((row.paused ? mutedText : textCol).name(QColor::HexRgb)));
+            }
+        }
+
+        syncVolBtn->setIcon(makeLinkIcon(s.syncVolumes ? accent : mutedText));
+        if (viewPadBtn && QIcon::fromTheme(QStringLiteral("view-grid")).isNull())
+        {
+            viewPadBtn->setIcon(makePadGridIcon(textCol));
+        }
+        if (s.syncVolumes)
+        {
+            syncVolBtn->setStyleSheet(QStringLiteral(
+                "QToolButton { background: rgba(%1, %2, %3, 0.20); border: 1px solid %4; "
+                "border-radius: 6px; padding: 4px; }")
+                                          .arg(accent.red())
+                                          .arg(accent.green())
+                                          .arg(accent.blue())
+                                          .arg(accent.name(QColor::HexRgb)));
+        }
+        else
+        {
+            syncVolBtn->setStyleSheet(QStringLiteral(
+                "QToolButton { background: transparent; border: 1px solid %1; "
+                "border-radius: 6px; padding: 4px; }"
+                "QToolButton:hover { border-color: %2; }")
+                                          .arg(midBorder.name(QColor::HexRgb), accent.name(QColor::HexRgb)));
         }
     }
 
@@ -2819,6 +3513,24 @@ namespace Soundux::Objects
         {
             startPassthrough(application);
         }
+        syncPassthroughRows();
+    }
+
+    void QtWindow::stopAllPassthroughFromUi()
+    {
+        if (Globals::gAudioBackend)
+        {
+            Globals::gAudioBackend->stopAllPassthrough();
+            const auto playing = Globals::gAudio.getPlayingSounds();
+            const bool anyRemotePlaying = std::any_of(
+                playing.begin(), playing.end(),
+                [](const PlayingSound &ps) { return !ps.isPreview && !ps.playbackDevice.isDefault; });
+            if (!anyRemotePlaying)
+            {
+                Globals::gAudioBackend->stopSoundInput();
+            }
+        }
+        syncPassthroughRows();
     }
 
     std::vector<std::shared_ptr<IconPlaybackApp>> QtWindow::fetchPlaybackApps()

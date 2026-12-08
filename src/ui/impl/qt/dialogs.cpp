@@ -8,6 +8,7 @@
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
+#include <QEvent>
 #include <QFormLayout>
 #include <QFrame>
 #include <QGroupBox>
@@ -16,15 +17,18 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QSlider>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <cmath>
 #include <core/global/globals.hpp>
 #include <filesystem>
 #include <helper/audio/audio.hpp>
@@ -35,6 +39,82 @@
 
 namespace Soundux::Objects
 {
+    namespace
+    {
+        class DialogVolumeSlider : public QSlider
+        {
+            bool dragging = false;
+
+            int valueForX(double x) const
+            {
+                constexpr double margin = 7.0;
+                const double span = std::max(1.0, static_cast<double>(width()) - 2.0 * margin);
+                const double norm = std::clamp((x - margin) / span, 0.0, 1.0);
+                return minimum() +
+                       static_cast<int>(std::lround(norm * static_cast<double>(maximum() - minimum())));
+            }
+
+          public:
+            using QSlider::QSlider;
+
+          protected:
+            void mousePressEvent(QMouseEvent *event) override
+            {
+                if (event->button() == Qt::LeftButton)
+                {
+                    dragging = true;
+                    setSliderDown(true);
+                    setValue(valueForX(event->position().x()));
+                    event->accept();
+                    return;
+                }
+                QSlider::mousePressEvent(event);
+            }
+
+            void mouseMoveEvent(QMouseEvent *event) override
+            {
+                if (dragging && (event->buttons() & Qt::LeftButton))
+                {
+                    setValue(valueForX(event->position().x()));
+                    event->accept();
+                    return;
+                }
+                QSlider::mouseMoveEvent(event);
+            }
+
+            void mouseReleaseEvent(QMouseEvent *event) override
+            {
+                if (dragging && event->button() == Qt::LeftButton)
+                {
+                    dragging = false;
+                    setSliderDown(false);
+                    setValue(valueForX(event->position().x()));
+                    event->accept();
+                    return;
+                }
+                QSlider::mouseReleaseEvent(event);
+            }
+        };
+
+        void applySlimSliderStyle(QSlider *slider, const QPalette &pal)
+        {
+            const bool dark = pal.color(QPalette::Window).lightness() < 128;
+            const QString trackCol = (dark ? QColor(QStringLiteral("#35393e"))
+                                           : pal.color(QPalette::Mid).lighter(115))
+                                         .name(QColor::HexRgb);
+            const QString fillCol = pal.color(QPalette::Highlight).name(QColor::HexRgb);
+            const QString handleCol =
+                (dark ? QColor(QStringLiteral("#eff0f1")) : QColor(QStringLiteral("#ffffff"))).name(QColor::HexRgb);
+            slider->setStyleSheet(QStringLiteral(
+                "QSlider::groove:horizontal { height: 6px; background: %1; border-radius: 3px; }"
+                "QSlider::sub-page:horizontal { height: 6px; background: %2; border-radius: 3px; }"
+                "QSlider::add-page:horizontal { height: 6px; background: %1; border-radius: 3px; }"
+                "QSlider::handle:horizontal { width: 14px; height: 14px; margin: -4px 0; border-radius: 7px; "
+                "background: %3; border: 2px solid %2; }")
+                                      .arg(trackCol, fillCol, handleCol));
+        }
+    } // namespace
+
     QIcon iconFromSpec(const std::string &iconSpec)
     {
         if (iconSpec.empty())
@@ -157,9 +237,11 @@ namespace Soundux::Objects
 
         localCheck = new QCheckBox(tr("Override local volume"), this);
         localCheck->setChecked(sound.localVolume.has_value());
-        localSlider = new QSlider(Qt::Horizontal, this);
+        localSlider = new DialogVolumeSlider(Qt::Horizontal, this);
         localSlider->setRange(0, 100);
         localSlider->setValue(sound.localVolume.value_or(Globals::gSettings.localVolume));
+        localSlider->setCursor(Qt::PointingHandCursor);
+        applySlimSliderStyle(localSlider, palette());
         localSpin = new QSpinBox(this);
         localSpin->setRange(0, 100);
         localSpin->setSuffix(QStringLiteral("%"));
@@ -180,9 +262,11 @@ namespace Soundux::Objects
 
         remoteCheck = new QCheckBox(tr("Override remote volume"), this);
         remoteCheck->setChecked(sound.remoteVolume.has_value());
-        remoteSlider = new QSlider(Qt::Horizontal, this);
+        remoteSlider = new DialogVolumeSlider(Qt::Horizontal, this);
         remoteSlider->setRange(0, 100);
         remoteSlider->setValue(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
+        remoteSlider->setCursor(Qt::PointingHandCursor);
+        applySlimSliderStyle(remoteSlider, palette());
         remoteSpin = new QSpinBox(this);
         remoteSpin->setRange(0, 100);
         remoteSpin->setSuffix(QStringLiteral("%"));
@@ -225,6 +309,22 @@ namespace Soundux::Objects
         return remoteCheck->isChecked() ? std::optional<int>(remoteSpin->value()) : std::nullopt;
     }
 
+    void CustomVolumeDialog::changeEvent(QEvent *event)
+    {
+        QDialog::changeEvent(event);
+        if (event && event->type() == QEvent::PaletteChange)
+        {
+            if (localSlider)
+            {
+                applySlimSliderStyle(localSlider, palette());
+            }
+            if (remoteSlider)
+            {
+                applySlimSliderStyle(remoteSlider, palette());
+            }
+        }
+    }
+
     // ======================== PassthroughDialog ========================
 
     PassthroughDialog::PassthroughDialog(QtWindow *owner, QWidget *parent) : QDialog(parent), owner(owner)
@@ -234,7 +334,7 @@ namespace Soundux::Objects
 
         auto *layout = new QVBoxLayout(this);
         auto *desc = new QLabel(
-            tr("Route audio from a running playback application through your selected Soundux output."), this);
+            tr("Route audio from a running playback application through your selected Cuewire output."), this);
         desc->setWordWrap(true);
         layout->addWidget(desc);
 
@@ -246,12 +346,13 @@ namespace Soundux::Objects
         auto *btnRow = new QHBoxLayout();
         toggleButton = new QPushButton(tr("Pass Through"), this);
         toggleButton->setEnabled(false);
-        auto *stopAllBtn = new QPushButton(tr("Stop All"), this);
+        stopAllButton = new QPushButton(tr("Stop All"), this);
+        stopAllButton->setEnabled(false);
         auto *refreshBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("view-refresh")), tr("Refresh"), this);
         auto *closeBtn = new QPushButton(tr("Close"), this);
 
         btnRow->addWidget(toggleButton);
-        btnRow->addWidget(stopAllBtn);
+        btnRow->addWidget(stopAllButton);
         btnRow->addStretch();
         btnRow->addWidget(refreshBtn);
         btnRow->addWidget(closeBtn);
@@ -273,8 +374,12 @@ namespace Soundux::Objects
                 refreshList();
             }
         });
-        connect(stopAllBtn, &QPushButton::clicked, this, [this] {
-            if (Globals::gAudioBackend)
+        connect(stopAllButton, &QPushButton::clicked, this, [this] {
+            if (this->owner)
+            {
+                this->owner->stopAllPassthroughFromUi();
+            }
+            else if (Globals::gAudioBackend)
             {
                 Globals::gAudioBackend->stopAllPassthrough();
                 const auto playing = Globals::gAudio.getPlayingSounds();
@@ -331,6 +436,10 @@ namespace Soundux::Objects
             }
         }
 
+        if (stopAllButton)
+        {
+            stopAllButton->setEnabled(!active.empty());
+        }
         updateButtonState();
     }
 
@@ -377,6 +486,12 @@ namespace Soundux::Objects
         urlRow->addWidget(fetchButton);
         layout->addLayout(urlRow);
 
+        auto *targetRow = new QHBoxLayout();
+        targetRow->addWidget(new QLabel(tr("Target Tab:"), this));
+        targetTabLabel = new QLabel(this);
+        targetRow->addWidget(targetTabLabel, 1);
+        layout->addLayout(targetRow);
+
         infoLabel = new QLabel(this);
         infoLabel->setWordWrap(true);
         infoLabel->setVisible(false);
@@ -403,6 +518,13 @@ namespace Soundux::Objects
         btnRow->addWidget(downloadButton);
         btnRow->addWidget(closeBtn);
         layout->addLayout(btnRow);
+
+        connect(urlEdit, &QLineEdit::returnPressed, this, [this] {
+            if (fetchButton && fetchButton->isEnabled())
+            {
+                fetchButton->click();
+            }
+        });
 
         connect(fetchButton, &QPushButton::clicked, this, [this] {
             const auto url = urlEdit->text().trimmed().toStdString();
@@ -446,6 +568,11 @@ namespace Soundux::Objects
                         guard->infoLabel->setText(summary);
                         guard->infoLabel->setVisible(true);
                     }
+                    else
+                    {
+                        guard->statusLabel->setText(tr("Could not fetch media info — check URL or yt-dlp"));
+                        guard->statusLabel->setVisible(true);
+                    }
                 });
             }).detach();
         });
@@ -456,9 +583,9 @@ namespace Soundux::Objects
             {
                 return;
             }
-            if (Globals::gData.getTabs().empty())
+            if (Globals::gData.getTabs().empty() || Globals::gData.isOnFavorites)
             {
-                this->owner->showStatusMessage(tr("Add a folder tab first before downloading"), true);
+                this->owner->showStatusMessage(tr("Select a folder tab first before downloading"), true);
                 return;
             }
 
@@ -518,15 +645,41 @@ namespace Soundux::Objects
             statusLabel->setText(tr("Cancelling..."));
         });
         connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
+        refreshTargetTab();
+    }
+
+    void DownloaderDialog::showEvent(QShowEvent *event)
+    {
+        QDialog::showEvent(event);
+        refreshTargetTab();
+    }
+
+    void DownloaderDialog::refreshTargetTab()
+    {
+        const auto tab = (Globals::gData.getTabs().empty() || Globals::gData.isOnFavorites)
+                             ? std::optional<Tab>{}
+                             : Globals::gData.getTab(Globals::gSettings.selectedTab);
+        const bool hasTab = tab.has_value();
+        if (targetTabLabel)
+        {
+            targetTabLabel->setText(hasTab ? QString::fromStdString(tab->name)
+                                           : tr("Select a folder tab first"));
+        }
+        if (downloadButton)
+        {
+            downloadButton->setEnabled(Globals::gYtdl.available() && !busy && hasTab);
+        }
     }
 
     void DownloaderDialog::setBusy(bool state, bool cancellable)
     {
         busy = state;
         const bool avail = Globals::gYtdl.available();
+        const bool hasTab = !Globals::gData.getTabs().empty() && !Globals::gData.isOnFavorites &&
+                            Globals::gData.getTab(Globals::gSettings.selectedTab).has_value();
         urlEdit->setEnabled(avail && !busy);
         fetchButton->setEnabled(avail && !busy);
-        downloadButton->setEnabled(avail && !busy);
+        downloadButton->setEnabled(avail && !busy && hasTab);
         cancelButton->setEnabled(true);
         cancelButton->setVisible(busy && cancellable);
     }
@@ -551,10 +704,11 @@ namespace Soundux::Objects
         : QDialog(parent), owner(owner)
     {
         setWindowTitle(tr("Preferences"));
-        setMinimumSize(500, 440);
+        setMinimumSize(520, 490);
 
         auto *rootLayout = new QVBoxLayout(this);
-        auto *tabs = new QTabWidget(this);
+        tabWidget = new QTabWidget(this);
+        auto *tabs = tabWidget;
         rootLayout->addWidget(tabs);
 
         // ---- General Tab ----
@@ -584,43 +738,60 @@ namespace Soundux::Objects
 
         // ---- Audio Tab ----
         auto *audioPage = new QWidget(this);
-        auto *audioForm = new QFormLayout(audioPage);
+        auto *audioLayout = new QVBoxLayout(audioPage);
+        audioLayout->setSpacing(10);
 
-        backendCombo = new QComboBox(audioPage);
+        auto *routingGroup = new QGroupBox(tr("Output Routing"), audioPage);
+        auto *routingForm = new QFormLayout(routingGroup);
+        routingForm->setVerticalSpacing(6);
+
+        backendCombo = new QComboBox(routingGroup);
         backendCombo->addItems({tr("None"), tr("PipeWire"), tr("PulseAudio")});
-        audioForm->addRow(tr("Audio Backend:"), backendCombo);
+        routingForm->addRow(tr("Audio Backend:"), backendCombo);
 
-        allowMultipleCheck = new QCheckBox(tr("Allow multiple output applications"), audioPage);
-        autoRefreshCheck = new QCheckBox(tr("Auto-refresh audio applications"), audioPage);
-        rememberAppsCheck = new QCheckBox(tr("Remember output application choices"), audioPage);
-        useDefaultCheck = new QCheckBox(tr("Use Soundux as default microphone device"), audioPage);
-        mutePlaybackCheck = new QCheckBox(tr("Mute microphone during playback"), audioPage);
-        allowOverlapCheck = new QCheckBox(tr("Allow overlapping sounds"), audioPage);
-        normalizeCheck = new QCheckBox(tr("Normalize sound volumes (equalize loudness)"), audioPage);
+        allowMultipleCheck = new QCheckBox(tr("Allow multiple output applications"), routingGroup);
+        autoRefreshCheck = new QCheckBox(tr("Auto-refresh audio applications"), routingGroup);
+        rememberAppsCheck = new QCheckBox(tr("Remember output application choices"), routingGroup);
+        useDefaultCheck = new QCheckBox(tr("Use Cuewire as default microphone device"), routingGroup);
+        routingForm->addRow(allowMultipleCheck);
+        routingForm->addRow(autoRefreshCheck);
+        routingForm->addRow(rememberAppsCheck);
+        routingForm->addRow(useDefaultCheck);
+        audioLayout->addWidget(routingGroup);
 
-        targetDbSpin = new QDoubleSpinBox(audioPage);
+        auto *playbackGroup = new QGroupBox(tr("Playback"), audioPage);
+        auto *playbackLayout = new QVBoxLayout(playbackGroup);
+        playbackLayout->setSpacing(6);
+        mutePlaybackCheck = new QCheckBox(tr("Mute microphone during playback"), playbackGroup);
+        allowOverlapCheck = new QCheckBox(tr("Allow overlapping sounds"), playbackGroup);
+        playbackLayout->addWidget(mutePlaybackCheck);
+        playbackLayout->addWidget(allowOverlapCheck);
+        audioLayout->addWidget(playbackGroup);
+
+        auto *normGroup = new QGroupBox(tr("Volume Normalization"), audioPage);
+        auto *normForm = new QFormLayout(normGroup);
+        normForm->setVerticalSpacing(6);
+        normalizeCheck = new QCheckBox(tr("Normalize sound volumes (equalize loudness)"), normGroup);
+
+        targetDbSpin = new QDoubleSpinBox(normGroup);
         targetDbSpin->setRange(-40.0, -6.0);
         targetDbSpin->setSingleStep(1.0);
         targetDbSpin->setDecimals(1);
         targetDbSpin->setSuffix(QStringLiteral(" dB"));
 
-        calibrateMicBtn = new QPushButton(tr("Calibrate Target from Mic (3s)..."), audioPage);
-        analyzeAllBtn = new QPushButton(tr("Analyze All Sounds Now"), audioPage);
+        calibrateMicBtn = new QPushButton(tr("Calibrate Target from Mic (3s)..."), normGroup);
+        analyzeAllBtn = new QPushButton(tr("Analyze All Sounds Now"), normGroup);
         auto *normToolsRow = new QHBoxLayout();
         normToolsRow->setContentsMargins(0, 0, 0, 0);
         normToolsRow->addWidget(calibrateMicBtn);
         normToolsRow->addWidget(analyzeAllBtn);
         normToolsRow->addStretch(1);
 
-        audioForm->addRow(allowMultipleCheck);
-        audioForm->addRow(autoRefreshCheck);
-        audioForm->addRow(rememberAppsCheck);
-        audioForm->addRow(useDefaultCheck);
-        audioForm->addRow(mutePlaybackCheck);
-        audioForm->addRow(allowOverlapCheck);
-        audioForm->addRow(normalizeCheck);
-        audioForm->addRow(tr("Target Loudness:"), targetDbSpin);
-        audioForm->addRow(QString(), normToolsRow);
+        normForm->addRow(normalizeCheck);
+        normForm->addRow(tr("Target Loudness:"), targetDbSpin);
+        normForm->addRow(QString(), normToolsRow);
+        audioLayout->addWidget(normGroup);
+        audioLayout->addStretch(1);
 
         tabs->addTab(audioPage, tr("Audio"));
 
@@ -662,7 +833,7 @@ namespace Soundux::Objects
         // ---- System Info Tab ----
         auto *infoPage = new QWidget(this);
         auto *infoLayout = new QVBoxLayout(infoPage);
-        auto *versionLabel = new QLabel(tr("Soundux %1").arg(QStringLiteral(SOUNDUX_VERSION)), infoPage);
+        auto *versionLabel = new QLabel(tr("Cuewire %1").arg(QStringLiteral(SOUNDUX_VERSION)), infoPage);
         QFont vf = versionLabel->font();
         vf.setBold(true);
         versionLabel->setFont(vf);
@@ -688,10 +859,10 @@ namespace Soundux::Objects
             }
         });
         connect(releasesBtn, &QPushButton::clicked, this, [] {
-            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/7pxvr/Soundux-mod/releases")));
+            QDesktopServices::openUrl(QUrl(QStringLiteral("https://github.com/7pxvr/Cuewire/releases")));
         });
 
-        tabs->addTab(infoPage, tr("About & System Info"));
+        tabs->addTab(infoPage, tr("About && System Info"));
 
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, this);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::close);
@@ -901,6 +1072,14 @@ namespace Soundux::Objects
     void SettingsDialog::refreshValues()
     {
         syncFromGlobal();
+    }
+
+    void SettingsDialog::selectTab(int index)
+    {
+        if (tabWidget && index >= 0 && index < tabWidget->count())
+        {
+            tabWidget->setCurrentIndex(index);
+        }
     }
 
     void SettingsDialog::applySetting(const std::function<void(Settings &)> &mutator)

@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
-project(soundux VERSION 0.3.1 DESCRIPTION "A crossplatform soundboard")
+project(cuewire VERSION 0.3.2 DESCRIPTION "A Linux soundboard and audio router")
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
-set(FULL_VERSION_STRING "0.3.1" CACHE STRING "Full Soundux version string")
+set(FULL_VERSION_STRING "0.3.2" CACHE STRING "Full Cuewire version string")
 find_package(Git QUIET)
 if (Git_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
     execute_process(
@@ -118,15 +118,16 @@ set_target_properties(soundux PROPERTIES
 
 set_target_properties(soundux PROPERTIES VERSION ${PROJECT_VERSION})
 set_target_properties(soundux PROPERTIES PROJECT_NAME ${PROJECT_NAME})
+set_target_properties(soundux PROPERTIES OUTPUT_NAME "cuewire")
 
 if(USE_FLATPAK)
     target_compile_definitions(soundux PRIVATE USE_FLATPAK)
     target_link_libraries(soundux PRIVATE ${PULSEAUDIO_LIBRARY})
     install(TARGETS soundux DESTINATION bin)
 else()
-    set(CMAKE_INSTALL_PREFIX "/opt/soundux" CACHE PATH "Install path prefix, prepended onto install directories." FORCE)
+    set(CMAKE_INSTALL_PREFIX "/opt/cuewire" CACHE PATH "Install path prefix, prepended onto install directories." FORCE)
     install(TARGETS soundux DESTINATION .)
-    install(FILES "${CMAKE_SOURCE_DIR}/deployment/soundux.desktop" DESTINATION /usr/share/applications)
+    install(FILES "${CMAKE_SOURCE_DIR}/deployment/cuewire.desktop" DESTINATION /usr/share/applications)
     install(FILES "${CMAKE_SOURCE_DIR}/deployment/appstream/io.github.Soundux.metainfo.xml" DESTINATION /usr/share/metainfo)
-    install(FILES "${CMAKE_SOURCE_DIR}/assets/soundux.png" DESTINATION /usr/share/pixmaps)
+    install(FILES "${CMAKE_SOURCE_DIR}/assets/soundux.png" DESTINATION /usr/share/pixmaps RENAME cuewire.png)
 endif()

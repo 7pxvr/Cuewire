@@ -4,7 +4,7 @@
 
 # VIBECODE WARNING
 
-This is made by ChatGPT Codex. I made it for my own personal use and for people who were interested in atleast somewhat working soundux.
+Cuewire (formerly Soundux-mod) is a native Qt 6 Widgets fork based on Soundux, made for personal use and anyone looking for a reliable Linux/Wayland soundboard and audio router.
 
 The UI uses native Qt 6 Widgets (`qt6-base`, `qt6-svg`) with native Wayland support.
 Application audio can stream right to your microphone, without having to deal with audio devices each time.
@@ -18,7 +18,7 @@ The app automatically monitors applications via PipeWire events and remembers ou
 
 <div align="center">
   <p>
-    Read the documentation in:
+    Read the original Soundux documentation in:
     <br>
     <a href="https://github.com/Soundux/Soundux/blob/master/README.md">[English]</a>
     <a href="https://github.com/Soundux/Soundux/blob/master/i18n/LISEZMOI.md">[French]</a>
@@ -26,24 +26,24 @@ The app automatically monitors applications via PipeWire events and remembers ou
     <br><br><br>
     <img src="assets/logo.gif" height="200"/>
     <br>
-    <h6>A Linux soundboard 🔊</h6>
+    <h6>Cuewire — A Linux soundboard & audio router 🔊</h6>
     <br>
-        <a href="https://github.com/7pxvr/Soundux-mod/releases">
-      <img src="https://img.shields.io/github/release/7pxvr/Soundux-mod.svg?style=flat-square" alt="Latest Stable Release" />
-    </a>
-    <br>
-    <a href="https://github.com/7pxvr/Soundux-mod/stargazers">
-      <img src="https://img.shields.io/github/stars/7pxvr/Soundux-mod?style=flat-square" alt="GitHub Repo stars">
-    </a>
-    <a href="https://github.com/7pxvr/Soundux-mod/issues">
-      <img src="https://img.shields.io/github/issues/7pxvr/Soundux-mod?style=flat-square" alt="GitHub issues">
-    </a>
-    <a href="https://github.com/7pxvr/Soundux-mod/pulls">
-      <img src="https://img.shields.io/github/issues-pr-raw/7pxvr/Soundux-mod?label=pulls&style=flat-square" alt="GitHub pull requests">
+        <a href="https://github.com/7pxvr/Cuewire/releases">
+      <img src="https://img.shields.io/github/release/7pxvr/Cuewire.svg?style=flat-square" alt="Latest Stable Release" />
     </a>
     <br>
-    <a href="https://github.com/7pxvr/Soundux-mod/blob/master/LICENSE">
-      <img src="https://img.shields.io/github/license/7pxvr/Soundux-mod.svg?style=flat-square" alt="License" />
+    <a href="https://github.com/7pxvr/Cuewire/stargazers">
+      <img src="https://img.shields.io/github/stars/7pxvr/Cuewire?style=flat-square" alt="GitHub Repo stars">
+    </a>
+    <a href="https://github.com/7pxvr/Cuewire/issues">
+      <img src="https://img.shields.io/github/issues/7pxvr/Cuewire?style=flat-square" alt="GitHub issues">
+    </a>
+    <a href="https://github.com/7pxvr/Cuewire/pulls">
+      <img src="https://img.shields.io/github/issues-pr-raw/7pxvr/Cuewire?label=pulls&style=flat-square" alt="GitHub pull requests">
+    </a>
+    <br>
+    <a href="https://github.com/7pxvr/Cuewire/blob/master/LICENSE">
+      <img src="https://img.shields.io/github/license/7pxvr/Cuewire.svg?style=flat-square" alt="License" />
     </a>
     <a href="https://discord.gg/4HwSGN4Ec2">
       <img src="https://img.shields.io/discord/697348809591750706?label=discord&style=flat-square" alt="Discord" />
@@ -52,8 +52,8 @@ The app automatically monitors applications via PipeWire events and remembers ou
       <img src="https://img.shields.io/badge/chat-matrix%20space-blue?style=flat-square" alt="Matrix" />
     </a>
     <br>
-    <a href="https://github.com/7pxvr/Soundux-mod/actions/workflows/compile_arch.yml">
-      <img src="https://img.shields.io/github/actions/workflow/status/7pxvr/Soundux-mod/compile_arch.yml?branch=master&label=pacman%20package&style=flat-square" alt="Pacman package build" />
+    <a href="https://github.com/7pxvr/Cuewire/actions/workflows/compile_arch.yml">
+      <img src="https://img.shields.io/github/actions/workflow/status/7pxvr/Cuewire/compile_arch.yml?branch=master&label=pacman%20package&style=flat-square" alt="Pacman package build" />
     </a>
     <hr>
     <a href="https://discord.com/invite/4HwSGN4Ec2">
@@ -75,8 +75,8 @@ The app automatically monitors applications via PipeWire events and remembers ou
 | ![Grid View Dark](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/grid-view-dark.png)              | ![Grid View Light](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/grid-view-light.png)              |
 
 # 👋 Introduction
-Soundux-mod is a Linux soundboard based on Soundux.
-With Soundux-mod you can play audio to a specific application or stream it directly to your microphone.
+Cuewire (formerly Soundux-mod) is a Linux soundboard and PipeWire audio router based on Soundux.
+With Cuewire you can play audio to a specific application, pass through live app audio with per-app gain, record clips from apps or mics, or stream directly to your microphone.
 
 # 🏃 Runtime Dependencies
 These are required to run the program
@@ -93,9 +93,9 @@ Please refer to your distro instructions on how to install
 ## 🐧 Linux
 
 ### <img src="https://www.vectorlogo.zone/logos/archlinux/archlinux-icon.svg" height="20"/> Arch Linux and derivatives
-Download the `soundux-mod-*.pkg.tar.zst` package from the [latest GitHub release](https://github.com/7pxvr/Soundux-mod/releases/latest), then install it with pacman:
+Download the `cuewire-*.pkg.tar.zst` package from the [latest GitHub release](https://github.com/7pxvr/Cuewire/releases/latest), then install it with pacman:
 ```sh
-sudo pacman -U soundux-mod-*.pkg.tar.zst
+sudo pacman -U cuewire-*.pkg.tar.zst
 ```
 
 ### <img src="https://www.vectorlogo.zone/logos/linuxfoundation/linuxfoundation-icon.svg" height="20" /> Other Linux distributions
@@ -127,8 +127,8 @@ sudo dnf install git cmake gcc-c++ qt6-qtbase-devel qt6-qtsvg libXi-devel libXts
 ## 👷 Build
 Clone the repository
 ```sh
-git clone https://github.com/7pxvr/Soundux-mod.git
-cd Soundux-mod
+git clone https://github.com/7pxvr/Cuewire.git
+cd Cuewire
 git submodule update --init --recursive
 ```
 Create a build folder and start compilation
@@ -140,7 +140,7 @@ cmake --build . --config Release
 ```
 To start the program
 ```sh
-./soundux
+./cuewire
 ```
 
 ## 🖥️ Install

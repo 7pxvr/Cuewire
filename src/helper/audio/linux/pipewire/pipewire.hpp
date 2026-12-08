@@ -100,14 +100,39 @@ namespace Soundux
             void onCoreInfo(const pw_core_info *);
 
           private:
+            struct PassthroughEntry
+            {
+                pw_proxy *gainNodeProxy = nullptr;
+                std::uint32_t gainNodeId = 0;
+                std::string gainNodeName;
+                std::vector<std::uint32_t> links;
+                float volume = 1.0f;
+                bool muted = false;
+            };
+            struct AppCaptureEntry
+            {
+                pw_proxy *sinkProxy = nullptr;
+                std::uint32_t sinkNodeId = 0;
+                std::string sinkName;
+                std::vector<std::uint32_t> links;
+            };
+
             mutable std::recursive_mutex pipewireMutex;
             std::map<std::uint32_t, pw_proxy *> linkProxies;
             std::map<std::string, std::map<std::uint32_t, std::uint32_t>> soundInputLinks;
-            std::map<std::string, std::vector<std::uint32_t>> passthroughLinks;
+            std::map<std::string, PassthroughEntry> passthroughEntries;
+            AppCaptureEntry appCapture;
+            std::uint32_t passthroughNodeSeq = 0;
+            std::uint32_t appCaptureNodeSeq = 0;
 
           private:
             void sync();
             bool createNullSink();
+            bool createBoundNullSinkNode(pw_properties *props, const char *errorLabel, pw_proxy *&outProxy,
+                                         std::uint32_t &outNodeId);
+            bool createPassthroughGainNode(const std::string &nodeName, pw_proxy *&outProxy, std::uint32_t &outNodeId);
+            bool createAppCaptureSink(const std::string &nodeName, pw_proxy *&outProxy, std::uint32_t &outNodeId);
+            bool applyPassthroughProps(const PassthroughEntry &entry);
             bool deleteLink(std::uint32_t);
             std::optional<int> linkPorts(std::uint32_t, std::uint32_t);
 
@@ -133,6 +158,18 @@ namespace Soundux
             bool stopAllPassthrough() override;
             bool stopPassthrough(const std::string &app) override;
             bool passthroughFrom(std::shared_ptr<PlaybackApp> app) override;
+            bool setPassthroughVolume(const std::string &app, float volume) override;
+            bool setPassthroughMuted(const std::string &app, bool muted) override;
+            bool supportsPassthroughGain() const override
+            {
+                return true;
+            }
+            bool supportsAppCapture() const override
+            {
+                return true;
+            }
+            std::optional<std::string> startAppCapture(std::shared_ptr<PlaybackApp> app) override;
+            void stopAppCapture() override;
 
             bool stopSoundInput() override;
             bool inputSoundTo(std::shared_ptr<RecordingApp> app) override;

@@ -20,6 +20,7 @@ class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
+class QTabWidget;
 
 namespace Soundux::Objects
 {
@@ -62,6 +63,9 @@ namespace Soundux::Objects
         QSlider *remoteSlider = nullptr;
         QSpinBox *remoteSpin = nullptr;
 
+      protected:
+        void changeEvent(QEvent *event) override;
+
       public:
         CustomVolumeDialog(const Sound &sound, QWidget *parent = nullptr);
 
@@ -77,6 +81,7 @@ namespace Soundux::Objects
         QtWindow *owner = nullptr;
         QListWidget *appList = nullptr;
         QPushButton *toggleButton = nullptr;
+        QPushButton *stopAllButton = nullptr;
 
         void updateButtonState();
 
@@ -92,6 +97,7 @@ namespace Soundux::Objects
       private:
         QtWindow *owner = nullptr;
         QLineEdit *urlEdit = nullptr;
+        QLabel *targetTabLabel = nullptr;
         QPushButton *fetchButton = nullptr;
         QPushButton *downloadButton = nullptr;
         QPushButton *cancelButton = nullptr;
@@ -103,8 +109,12 @@ namespace Soundux::Objects
 
         void setBusy(bool state, bool cancellable = false);
 
+      protected:
+        void showEvent(QShowEvent *event) override;
+
       public:
         explicit DownloaderDialog(QtWindow *owner, QWidget *parent = nullptr);
+        void refreshTargetTab();
         void setDownloadProgress(float progress, const std::string &eta);
     };
 
@@ -114,6 +124,7 @@ namespace Soundux::Objects
 
       private:
         QtWindow *owner = nullptr;
+        QTabWidget *tabWidget = nullptr;
         QComboBox *themeCombo = nullptr;
         QComboBox *viewModeCombo = nullptr;
         QComboBox *backendCombo = nullptr;
@@ -140,6 +151,7 @@ namespace Soundux::Objects
       public:
         SettingsDialog(QtWindow *owner, bool trayAvailable, QWidget *parent = nullptr);
         void refreshValues();
+        void selectTab(int index);
     };
 } // namespace Soundux::Objects
 #endif

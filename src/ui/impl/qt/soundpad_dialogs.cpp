@@ -1,6 +1,7 @@
 #if defined(SOUNDUX_UI_QT)
 #include "soundpad_dialogs.hpp"
 #include "qt_window.hpp"
+#include <QAbstractItemView>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -19,6 +20,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QTimer>
+#include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <algorithm>
@@ -28,6 +30,7 @@
 #include <helper/audio/audio.hpp>
 #include <helper/misc/misc.hpp>
 #include <map>
+#include <set>
 #include <thread>
 
 namespace Soundux::Objects
@@ -72,6 +75,20 @@ namespace Soundux::Objects
                 }
             }
             return dir / (baseName + "_copy" + ext);
+        }
+
+        QIcon resolveAppIcon(const std::string &iconSpec)
+        {
+            if (iconSpec.empty())
+            {
+                return {};
+            }
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(iconSpec, ec))
+            {
+                return QIcon(QString::fromStdString(iconSpec));
+            }
+            return QIcon::fromTheme(QString::fromStdString(iconSpec));
         }
     } // namespace
 
@@ -653,13 +670,21 @@ namespace Soundux::Objects
         connect(editBtn, &QPushButton::clicked, this, &HotkeyOverviewDialog::editSelected);
         connect(clearBtn, &QPushButton::clicked, this, &HotkeyOverviewDialog::clearSelected);
         connect(tree, &QTreeWidget::itemDoubleClicked, this, [this](QTreeWidgetItem *, int) { editSelected(); });
-        connect(tree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *cur, QTreeWidgetItem *) {
-            editBtn->setEnabled(cur != nullptr);
-            clearBtn->setEnabled(cur != nullptr);
+        connect(tree, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem *, QTreeWidgetItem *) {
+            updateActionButtons();
         });
         connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
 
         rebuildList();
+    }
+
+    void HotkeyOverviewDialog::updateActionButtons()
+    {
+        auto *cur = tree ? tree->currentItem() : nullptr;
+        const bool isWaylandPtt =
+            cur && cur->data(0, Qt::UserRole).toString() == QLatin1String("ptt") && Helpers::isWaylandSession();
+        editBtn->setEnabled(cur != nullptr && !isWaylandPtt);
+        clearBtn->setEnabled(cur != nullptr && (!isWaylandPtt || !Globals::gSettings.pushToTalkKeys.empty()));
     }
 
     void HotkeyOverviewDialog::refresh()
@@ -731,19 +756,30 @@ namespace Soundux::Objects
             item->setText(1, e.tabName);
             item->setText(2, e.seq.isEmpty() ? tr("Not set") : e.seq);
 
-            const bool hasConflict = !e.seq.isEmpty() && seqCounts[e.seq] > 1;
-            item->setText(3, hasConflict ? tr("Conflict") : (e.seq.isEmpty() ? QString() : tr("OK")));
-            if (hasConflict)
+            const bool isWaylandPtt = (e.kind == QLatin1String("ptt") && Helpers::isWaylandSession());
+            if (isWaylandPtt)
             {
-                item->setForeground(3, QBrush(QColor(217, 83, 79)));
+                item->setText(3, tr("Unavailable on Wayland"));
+                item->setForeground(3, palette().brush(QPalette::Disabled, QPalette::Text));
+                const QString note =
+                    tr("Synthetic Push-to-Talk key simulation is unavailable on Wayland (XTest is unavailable)");
+                item->setToolTip(0, note);
+                item->setToolTip(3, note);
+            }
+            else
+            {
+                const bool hasConflict = !e.seq.isEmpty() && seqCounts[e.seq] > 1;
+                item->setText(3, hasConflict ? tr("Conflict") : (e.seq.isEmpty() ? QString() : tr("OK")));
+                if (hasConflict)
+                {
+                    item->setForeground(3, QBrush(QColor(217, 83, 79)));
+                }
             }
             item->setData(0, Qt::UserRole, e.kind);
             item->setData(0, Qt::UserRole + 1, static_cast<unsigned int>(e.soundId));
         }
 
-        const bool hasCurrent = tree->currentItem() != nullptr;
-        editBtn->setEnabled(hasCurrent);
-        clearBtn->setEnabled(hasCurrent);
+        updateActionButtons();
     }
 
     void HotkeyOverviewDialog::editSelected()
@@ -755,6 +791,10 @@ namespace Soundux::Objects
         }
         const auto kind = item->data(0, Qt::UserRole).toString();
         const auto soundId = item->data(0, Qt::UserRole + 1).toUInt();
+        if (kind == QLatin1String("ptt") && Helpers::isWaylandSession())
+        {
+            return;
+        }
 
         std::vector<int> current;
         if (kind == QLatin1String("stop"))
@@ -847,14 +887,32 @@ namespace Soundux::Objects
         auto *layout = new QVBoxLayout(this);
         auto *form = new QFormLayout();
 
+        auto *sourceRow = new QHBoxLayout();
+        sourceRow->setContentsMargins(0, 0, 0, 0);
+        sourceRow->setSpacing(4);
         sourceCombo = new QComboBox(this);
+        sourceCombo->setMaxVisibleItems(15);
+        if (auto *popupView = sourceCombo->view())
+        {
+            popupView->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        }
+        refreshSourcesBtn = new QToolButton(this);
+        refreshSourcesBtn->setIcon(QIcon::fromTheme(QStringLiteral("view-refresh")));
+        refreshSourcesBtn->setAutoRaise(true);
+        refreshSourcesBtn->setToolTip(tr("Refresh audio sources and running apps"));
+        connect(refreshSourcesBtn, &QToolButton::clicked, this, &RecorderDialog::populateSources);
         populateSources();
-        form->addRow(tr("Input Source:"), sourceCombo);
+        sourceRow->addWidget(sourceCombo, 1);
+        sourceRow->addWidget(refreshSourcesBtn);
+        form->addRow(tr("Input Source:"), sourceRow);
+
+        ffmpegAvailable = Helpers::run("ffmpeg", {"-version"});
 
         formatCombo = new QComboBox(this);
         formatCombo->addItem(tr("OGG Vorbis (.ogg)"), QStringLiteral(".ogg"));
         formatCombo->addItem(tr("WAV (.wav)"), QStringLiteral(".wav"));
         formatCombo->addItem(tr("MP3 (.mp3)"), QStringLiteral(".mp3"));
+        formatCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         form->addRow(tr("Format:"), formatCombo);
 
         nameEdit = new QLineEdit(this);
@@ -899,14 +957,17 @@ namespace Soundux::Objects
             ++elapsedSec;
             const auto mins = elapsedSec / 60;
             const auto secs = elapsedSec % 60;
-            timerLabel->setText(
-                QStringLiteral("%1:%2").arg(mins, 2, 10, QLatin1Char('0')).arg(secs, 2, 10, QLatin1Char('0')));
+            const QString timeStr =
+                QStringLiteral("%1:%2").arg(mins, 2, 10, QLatin1Char('0')).arg(secs, 2, 10, QLatin1Char('0'));
+            timerLabel->setText(recording ? (QStringLiteral("● ") + timeStr) : timeStr);
         });
 
         connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
                 [this](int exitCode, QProcess::ExitStatus status) {
                     recording = false;
                     elapsedTimer->stop();
+                    cleanupAppCapture();
+                    updateTimerStyle();
                     updateControls();
 
                     if (!owner || owner->isShuttingDown())
@@ -984,28 +1045,92 @@ namespace Soundux::Objects
             process->disconnect(this);
         }
         stopRecording();
+        cleanupAppCapture();
+    }
+
+    void RecorderDialog::cleanupAppCapture()
+    {
+        if (!activeAppCapture)
+        {
+            return;
+        }
+        activeAppCapture = false;
+#if defined(__linux__)
+        if (Globals::gAudioBackend)
+        {
+            Globals::gAudioBackend->stopAppCapture();
+        }
+#endif
     }
 
     void RecorderDialog::populateSources()
     {
+        const QString prevData = sourceCombo->currentData().toString();
+        const bool oldBlocked = sourceCombo->blockSignals(true);
         sourceCombo->clear();
 
         auto [defaultSink, sinkOk] = Helpers::getResultCompact("pactl", {"get-default-sink"});
         defaultSink = trimWhitespace(defaultSink);
         if (sinkOk && !defaultSink.empty())
         {
-            sourceCombo->addItem(tr("Desktop Audio (Default Output Monitor)"),
-                                 QString::fromStdString(defaultSink + ".monitor"));
+            sourceCombo->addItem(QIcon::fromTheme(QStringLiteral("audio-speakers")),
+                                 tr("Desktop Audio (Default Output Monitor)"),
+                                 QStringLiteral("pulse:") + QString::fromStdString(defaultSink + ".monitor"));
         }
 
         auto [defaultSrc, srcOk] = Helpers::getResultCompact("pactl", {"get-default-source"});
         defaultSrc = trimWhitespace(defaultSrc);
         if (srcOk && !defaultSrc.empty())
         {
-            sourceCombo->addItem(tr("Microphone (Default Input)"), QString::fromStdString(defaultSrc));
+            sourceCombo->addItem(QIcon::fromTheme(QStringLiteral("audio-input-microphone")),
+                                 tr("Microphone (Default Input)"),
+                                 QStringLiteral("pulse:") + QString::fromStdString(defaultSrc));
         }
 
-        sourceCombo->addItem(tr("System Default Capture"), QStringLiteral("default"));
+        sourceCombo->addItem(QIcon::fromTheme(QStringLiteral("audio-input-microphone")),
+                             tr("System Default Capture"), QStringLiteral("pulse:default"));
+
+#if defined(__linux__)
+        if (owner && Globals::gAudioBackend && Globals::gAudioBackend->supportsAppCapture())
+        {
+            const auto apps = owner->fetchPlaybackApps();
+            std::set<std::string> seenApps;
+            bool addedSeparator = false;
+            for (const auto &app : apps)
+            {
+                if (!app || app->application.empty() ||
+                    app->application.find("soundux") != std::string::npos ||
+                    !seenApps.insert(app->application).second)
+                {
+                    continue;
+                }
+                if (!addedSeparator)
+                {
+                    sourceCombo->insertSeparator(sourceCombo->count());
+                    addedSeparator = true;
+                }
+                QIcon icon = resolveAppIcon(app->appIcon);
+                if (icon.isNull())
+                {
+                    icon = QIcon::fromTheme(QStringLiteral("audio-x-generic"));
+                }
+                const QString label = tr("App: %1").arg(QString::fromStdString(app->name));
+                const QString spec = QStringLiteral("app:") + QString::fromStdString(app->application);
+                sourceCombo->addItem(icon, label, spec);
+            }
+        }
+#endif
+
+        int restoreIdx = prevData.isEmpty() ? -1 : sourceCombo->findData(prevData);
+        if (restoreIdx < 0 && sourceCombo->count() > 0)
+        {
+            restoreIdx = 0;
+        }
+        if (restoreIdx >= 0)
+        {
+            sourceCombo->setCurrentIndex(restoreIdx);
+        }
+        sourceCombo->blockSignals(oldBlocked);
     }
 
     void RecorderDialog::refresh()
@@ -1017,9 +1142,29 @@ namespace Soundux::Objects
         updateControls();
     }
 
+    void RecorderDialog::updateTimerStyle()
+    {
+        if (!timerLabel)
+        {
+            return;
+        }
+        if (recording)
+        {
+            timerLabel->setStyleSheet(QStringLiteral("color: #da4453;"));
+        }
+        else
+        {
+            timerLabel->setStyleSheet(QString());
+            const auto mins = elapsedSec / 60;
+            const auto secs = elapsedSec % 60;
+            timerLabel->setText(
+                QStringLiteral("%1:%2").arg(mins, 2, 10, QLatin1Char('0')).arg(secs, 2, 10, QLatin1Char('0')));
+        }
+    }
+
     void RecorderDialog::updateControls()
     {
-        const bool ffmpegOk = Helpers::run("ffmpeg", {"-version"});
+        const bool ffmpegOk = ffmpegAvailable;
         const auto tab = Globals::gData.getTabs().empty() ? std::optional<Tab>{}
                                                           : Globals::gData.getTab(Globals::gSettings.selectedTab);
         const bool hasTab = tab.has_value() && !Globals::gData.isOnFavorites;
@@ -1033,6 +1178,10 @@ namespace Soundux::Objects
         }
 
         sourceCombo->setEnabled(!recording && ffmpegOk);
+        if (refreshSourcesBtn)
+        {
+            refreshSourcesBtn->setEnabled(!recording && ffmpegOk);
+        }
         formatCombo->setEnabled(!recording && ffmpegOk);
         nameEdit->setEnabled(!recording && ffmpegOk);
         recordBtn->setEnabled(ffmpegOk && (recording || hasTab));
@@ -1055,6 +1204,47 @@ namespace Soundux::Objects
             return;
         }
 
+        const QString sourceSpec = sourceCombo->currentData().toString();
+        if (sourceSpec.isEmpty())
+        {
+            statusLabel->setText(tr("No input source selected"));
+            return;
+        }
+
+        QString pulseInput;
+        if (sourceSpec.startsWith(QStringLiteral("app:")))
+        {
+#if defined(__linux__)
+            const std::string appId = sourceSpec.mid(4).toStdString();
+            auto app = Globals::gAudioBackend ? Globals::gAudioBackend->getPlaybackApp(appId) : nullptr;
+            if (!app)
+            {
+                statusLabel->setText(tr("Selected app is no longer playing audio"));
+                populateSources();
+                return;
+            }
+            auto monitor = Globals::gAudioBackend->startAppCapture(app);
+            if (!monitor)
+            {
+                statusLabel->setText(tr("Failed to capture application audio"));
+                return;
+            }
+            activeAppCapture = true;
+            pulseInput = QString::fromStdString(*monitor);
+#else
+            statusLabel->setText(tr("Per-app recording is only supported on Linux"));
+            return;
+#endif
+        }
+        else if (sourceSpec.startsWith(QStringLiteral("pulse:")))
+        {
+            pulseInput = sourceSpec.mid(6);
+        }
+        else
+        {
+            pulseInput = sourceSpec;
+        }
+
         std::string baseName = trimWhitespace(nameEdit->text().toStdString());
         if (baseName.empty() || baseName == "." || baseName == "..")
         {
@@ -1070,7 +1260,7 @@ namespace Soundux::Objects
                             QStringLiteral("-f"),
                             QStringLiteral("pulse"),
                             QStringLiteral("-i"),
-                            sourceCombo->currentData().toString(),
+                            pulseInput,
                             QStringLiteral("-ac"),
                             QStringLiteral("2"),
                             QStringLiteral("-ar"),
@@ -1094,6 +1284,7 @@ namespace Soundux::Objects
         process->start(QStringLiteral("ffmpeg"), args);
         if (!process->waitForStarted(5000))
         {
+            cleanupAppCapture();
             lastRecordedPath.clear();
             statusLabel->setText(tr("Failed to start ffmpeg"));
             return;
@@ -1101,7 +1292,8 @@ namespace Soundux::Objects
 
         recording = true;
         elapsedSec = 0;
-        timerLabel->setText(QStringLiteral("00:00"));
+        timerLabel->setText(QStringLiteral("● 00:00"));
+        updateTimerStyle();
         elapsedTimer->start();
         statusLabel->setText(tr("Recording..."));
         updateControls();
@@ -1111,6 +1303,8 @@ namespace Soundux::Objects
     {
         if (!process || process->state() == QProcess::NotRunning)
         {
+            cleanupAppCapture();
+            updateTimerStyle();
             return;
         }
 
@@ -1127,6 +1321,8 @@ namespace Soundux::Objects
                 process->waitForFinished(1500);
             }
         }
+        cleanupAppCapture();
+        updateTimerStyle();
     }
 
     void RecorderDialog::closeEvent(QCloseEvent *event)

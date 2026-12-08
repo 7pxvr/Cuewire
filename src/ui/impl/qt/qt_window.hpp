@@ -70,6 +70,20 @@ namespace Soundux::Objects
             std::uint32_t soundId = 0;
         };
 
+        struct PassthroughRow
+        {
+            QWidget *container = nullptr;
+            QToolButton *pauseBtn = nullptr;
+            QLabel *iconLabel = nullptr;
+            QLabel *nameLabel = nullptr;
+            QLabel *badgeLabel = nullptr;
+            QLabel *volIconLabel = nullptr;
+            QSlider *volumeSlider = nullptr;
+            QLabel *volumeLabel = nullptr;
+            bool paused = false;
+            int volume = 100;
+        };
+
         std::unique_ptr<QApplication> app;
         mutable std::mutex appMutex;
         std::shared_ptr<std::atomic<bool>> aliveToken = std::make_shared<std::atomic<bool>>(true);
@@ -79,7 +93,9 @@ namespace Soundux::Objects
         QLineEdit *searchEdit = nullptr;
         QToolButton *searchAllTabsBtn = nullptr;
         QComboBox *sortModeCombo = nullptr;
-        QComboBox *viewModeCombo = nullptr;
+        QToolButton *viewListBtn = nullptr;
+        QToolButton *viewGridBtn = nullptr;
+        QToolButton *viewPadBtn = nullptr;
         QComboBox *sequenceModeCombo = nullptr;
         QToolButton *favoritesBtn = nullptr;
         QTabBar *tabBar = nullptr;
@@ -101,23 +117,22 @@ namespace Soundux::Objects
         QFrame *playingFrame = nullptr;
         QVBoxLayout *playingLayout = nullptr;
         std::map<std::uint32_t, PlayingRow> playingRows;
+        std::map<std::string, PassthroughRow> passthroughRows;
 
         // Bottom output & volume bar
         QLabel *outputsHeaderLabel = nullptr;
-        QToolButton *defaultMicBtn = nullptr;
+        QPushButton *outputTargetBtn = nullptr;
+        QMenu *outputTargetMenu = nullptr;
         QComboBox *routingModeCombo = nullptr;
-        QLabel *liveStatusLabel = nullptr;
-        QWidget *outputsContainer = nullptr;
-        QHBoxLayout *outputsLayout = nullptr;
         QToolButton *localMuteBtn = nullptr;
         QSlider *localVolSlider = nullptr;
         QLabel *localVolLabel = nullptr;
-        QPushButton *syncVolBtn = nullptr;
+        QToolButton *syncVolBtn = nullptr;
         QToolButton *remoteMuteBtn = nullptr;
         QSlider *remoteVolSlider = nullptr;
         QLabel *remoteVolLabel = nullptr;
-        QPushButton *pauseAllBtn = nullptr;
-        QPushButton *stopAllBtn = nullptr;
+        QToolButton *pauseAllBtn = nullptr;
+        QToolButton *stopAllBtn = nullptr;
         QLabel *backendStatusLabel = nullptr;
 
         // Tray
@@ -177,8 +192,10 @@ namespace Soundux::Objects
         void updatePlayingRowProgress(const PlayingSound &sound);
         void removePlayingRow(std::uint32_t playingId);
         void clearPlayingRows();
+        void syncPassthroughRows();
         void updateStopAllButton();
         void updateLiveAndPlaybackControls();
+        void updateMixerStyles();
 
       public:
         bool isShuttingDown() const
@@ -199,6 +216,7 @@ namespace Soundux::Objects
         void openHotkeyOverview();
         void openRecorderDialog();
         void togglePassthroughApp(const std::string &application);
+        void stopAllPassthroughFromUi();
         std::vector<std::shared_ptr<IconPlaybackApp>> fetchPlaybackApps();
         std::optional<std::vector<int>> promptHotkey(const QString &label, const std::vector<int> &currentKeys,
                                                      QWidget *parent = nullptr);

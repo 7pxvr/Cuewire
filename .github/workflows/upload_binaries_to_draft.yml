@@ -33,7 +33,7 @@ jobs:
       - name: Prepare Binaries
         run: |
           mkdir release
-          find "./Pacman package" -name "soundux-mod-*.pkg.tar.zst" -exec cp {} ./release/ \;
+          find "./Pacman package" -name "cuewire-*.pkg.tar.zst" -exec cp {} ./release/ \;
 
       - name: List Release Binaries
         run: "ls -lah release"

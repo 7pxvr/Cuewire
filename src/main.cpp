@@ -67,7 +67,7 @@ int main(int argc, char **arguments)
     if (std::find(args.begin(), args.end(), "--help") != args.end() ||
         std::find(args.begin(), args.end(), "-h") != args.end())
     {
-        Fancy::fancy.message() << "Soundux usage" << std::endl;
+        Fancy::fancy.message() << "Cuewire usage" << std::endl;
         Fancy::fancy.message() << "  -h --help        description of launch arguments" << std::endl;
         Fancy::fancy.message() << "  --hidden         start application hidden to taskbar" << std::endl;
         Fancy::fancy.message() << "  --reset-mutex    reset stale single-instance socket" << std::endl;
@@ -79,7 +79,7 @@ int main(int argc, char **arguments)
     gSingleInstance = std::make_unique<Soundux::Helpers::SingleInstance>();
     if (!gSingleInstance->acquire(resetInstance))
     {
-        Fancy::fancy.logTime().message() << "Soundux is already running - focusing existing window" << std::endl;
+        Fancy::fancy.logTime().message() << "Cuewire is already running - focusing existing window" << std::endl;
         return 0;
     }
 #endif

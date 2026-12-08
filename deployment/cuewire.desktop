@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Cuewire
+GenericName=Soundboard
+Exec=/opt/cuewire/cuewire
+Icon=cuewire
+Terminal=false
+Categories=Audio;Music;Player;AudioVideo;
+Comment=A native Linux soundboard and PipeWire audio router

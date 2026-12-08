@@ -17,6 +17,7 @@ class QLineEdit;
 class QProcess;
 class QPushButton;
 class QTimer;
+class QToolButton;
 class QTreeWidget;
 
 namespace Soundux::Objects
@@ -110,6 +111,7 @@ namespace Soundux::Objects
         QPushButton *clearBtn = nullptr;
 
         void rebuildList();
+        void updateActionButtons();
         void editSelected();
         void clearSelected();
 
@@ -125,6 +127,7 @@ namespace Soundux::Objects
       private:
         QtWindow *owner = nullptr;
         QComboBox *sourceCombo = nullptr;
+        QToolButton *refreshSourcesBtn = nullptr;
         QComboBox *formatCombo = nullptr;
         QLineEdit *nameEdit = nullptr;
         QLabel *targetTabLabel = nullptr;
@@ -139,11 +142,15 @@ namespace Soundux::Objects
         std::string targetTabPath;
         std::string lastRecordedPath;
         bool recording = false;
+        bool activeAppCapture = false;
+        bool ffmpegAvailable = false;
 
         void populateSources();
         void updateControls();
+        void updateTimerStyle();
         void startRecording();
         void stopRecording();
+        void cleanupAppCapture();
 
       protected:
         void closeEvent(QCloseEvent *event) override;

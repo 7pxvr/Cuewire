@@ -122,8 +122,8 @@ void VersionCheck::checkAsync(QObject *context,
     }
 
     auto *manager = new QNetworkAccessManager(context);
-    QNetworkRequest request(QUrl(QStringLiteral("https://api.github.com/repos/7pxvr/Soundux-mod/tags")));
-    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Soundux/") + QStringLiteral(SOUNDUX_VERSION));
+    QNetworkRequest request(QUrl(QStringLiteral("https://api.github.com/repos/7pxvr/Cuewire/tags")));
+    request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Cuewire/") + QStringLiteral(SOUNDUX_VERSION));
     request.setRawHeader("Accept", "application/vnd.github+json");
 
     auto *reply = manager->get(request);
