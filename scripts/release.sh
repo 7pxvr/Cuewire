@@ -227,7 +227,7 @@ if [[ "$AUR_ONLY" == false ]]; then
   PKG_FILE="${PKGBUILD_WORK}/${PKG_NAME}"
   [[ -f "$PKG_FILE" ]] || die "expected package not found: $PKG_FILE"
 
-  if ! strings "${PKGBUILD_WORK}/pkg/cuewire/opt/cuewire/cuewire" | grep -Fxq "$VERSION"; then
+  if ! grep -Fxq "$VERSION" < <(strings "${PKGBUILD_WORK}/pkg/cuewire/opt/cuewire/cuewire"); then
     die "packaged binary did not embed version string '${VERSION}'"
   fi
 
