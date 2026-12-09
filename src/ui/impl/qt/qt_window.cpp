@@ -11,6 +11,7 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDir>
 #include <QDrag>
 #include <QDragEnterEvent>
 #include <QDragMoveEvent>
@@ -168,9 +169,77 @@ namespace Soundux::Objects
             return QIcon::fromTheme(QStringLiteral("soundux"));
         }
 
+        bool isDarkUiTheme()
+        {
+            if (Globals::gSettings.theme == Enums::Theme::Dark)
+            {
+                return true;
+            }
+            if (Globals::gSettings.theme == Enums::Theme::Light)
+            {
+                return false;
+            }
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+            if (auto *hints = QGuiApplication::styleHints())
+            {
+                if (hints->colorScheme() == Qt::ColorScheme::Dark)
+                {
+                    return true;
+                }
+                if (hints->colorScheme() == Qt::ColorScheme::Light)
+                {
+                    return false;
+                }
+            }
+#endif
+            return QApplication::palette().color(QPalette::Window).lightness() < 128;
+        }
+
+        QIcon loadBreezeIcon(const QString &themeName)
+        {
+            const QStringList roots = isDarkUiTheme()
+                                          ? QStringList{QStringLiteral("/usr/share/icons/breeze-dark"),
+                                                        QStringLiteral("/usr/share/icons/breeze")}
+                                          : QStringList{QStringLiteral("/usr/share/icons/breeze"),
+                                                        QStringLiteral("/usr/share/icons/breeze-dark")};
+            static const QStringList categories = {
+                QStringLiteral("actions"), QStringLiteral("devices"), QStringLiteral("status"),
+                QStringLiteral("places"),  QStringLiteral("apps"),    QStringLiteral("categories"),
+            };
+            static const QStringList sizes = {
+                QStringLiteral("22"), QStringLiteral("24"), QStringLiteral("16"), QStringLiteral("32"),
+            };
+
+            for (const QString &root : roots)
+            {
+                if (!QDir(root).exists())
+                {
+                    continue;
+                }
+                for (const QString &cat : categories)
+                {
+                    for (const QString &sz : sizes)
+                    {
+                        const QString base = root + QLatin1Char('/') + cat + QLatin1Char('/') + sz + QLatin1Char('/');
+                        const QString direct = base + themeName + QStringLiteral(".svg");
+                        if (QFile::exists(direct))
+                        {
+                            return QIcon(direct);
+                        }
+                    }
+                }
+            }
+            return {};
+        }
+
         QIcon themeOrStandardIcon(const QString &themeName, QStyle::StandardPixmap fallback, QWidget *widget)
         {
-            QIcon icon = QIcon::fromTheme(themeName);
+            QIcon icon = loadBreezeIcon(themeName);
+            if (!icon.isNull())
+            {
+                return icon;
+            }
+            icon = QIcon::fromTheme(themeName);
             if (!icon.isNull())
             {
                 return icon;
@@ -1179,6 +1248,7 @@ namespace Soundux::Objects
 
     void QtWindow::applyTheme()
     {
+        bool isDark = QApplication::palette().color(QPalette::Window).lightness() < 128;
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
         if (auto *hints = QGuiApplication::styleHints())
         {
@@ -1186,17 +1256,36 @@ namespace Soundux::Objects
             {
                 case Enums::Theme::Dark:
                     hints->setColorScheme(Qt::ColorScheme::Dark);
+                    isDark = true;
                     break;
                 case Enums::Theme::Light:
                     hints->setColorScheme(Qt::ColorScheme::Light);
+                    isDark = false;
                     break;
                 case Enums::Theme::System:
                 default:
                     hints->unsetColorScheme();
+                    if (hints->colorScheme() == Qt::ColorScheme::Dark)
+                    {
+                        isDark = true;
+                    }
+                    else if (hints->colorScheme() == Qt::ColorScheme::Light)
+                    {
+                        isDark = false;
+                    }
                     break;
             }
         }
 #endif
+        const QString preferredIcons = isDark ? QStringLiteral("breeze-dark") : QStringLiteral("breeze");
+        if (QDir(QStringLiteral("/usr/share/icons/") + preferredIcons).exists())
+        {
+            QIcon::setThemeName(preferredIcons);
+            if (QDir(QStringLiteral("/usr/share/icons/breeze")).exists())
+            {
+                QIcon::setFallbackThemeName(QStringLiteral("breeze"));
+            }
+        }
         updateMixerStyles();
         if (mainWindow)
         {
@@ -1204,6 +1293,25 @@ namespace Soundux::Objects
                 if (!shuttingDown)
                 {
                     updateMixerStyles();
+                    if (mainWindow)
+                    {
+                        for (auto *btn : mainWindow->findChildren<QAbstractButton *>())
+                        {
+                            const QString name = btn->icon().name();
+                            if (!name.isEmpty())
+                            {
+                                btn->setIcon(QIcon::fromTheme(name));
+                            }
+                        }
+                        for (auto *act : mainWindow->findChildren<QAction *>())
+                        {
+                            const QString name = act->icon().name();
+                            if (!name.isEmpty())
+                            {
+                                act->setIcon(QIcon::fromTheme(name));
+                            }
+                        }
+                    }
                 }
             });
         }
@@ -1417,7 +1525,11 @@ namespace Soundux::Objects
         viewPadBtn->setCheckable(true);
         viewPadBtn->setAutoRaise(true);
         {
-            QIcon padIcon = QIcon::fromTheme(QStringLiteral("view-grid"));
+            QIcon padIcon = loadBreezeIcon(QStringLiteral("view-grid"));
+            if (padIcon.isNull())
+            {
+                padIcon = QIcon::fromTheme(QStringLiteral("view-grid"));
+            }
             if (padIcon.isNull())
             {
                 padIcon = makePadGridIcon(toolbar->palette().color(QPalette::WindowText));

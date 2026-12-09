@@ -66,13 +66,13 @@ The app automatically monitors applications via PipeWire events and remembers ou
 </div>
 
 # 👀 Preview
-| ![Dark Interface](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/home-dark.png)                   | ![Light Interface](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/home-light.png)                   |
-| -------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| ![Settings Dark](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/settings-dark.png)                | ![Settings Light](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/settings-light.png)                |
-| ![Search Dark](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/search-dark.png)                    | ![Search Light](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/search-light.png)                    |
-| ![Application Passthrough](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/pass-through-dark.png)  | ![Application Passthrough](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/pass-through-light.png)   |
-| ![Seek/Pause/Stop Dark](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/multiple-playing-dark.png) | ![Seek/Pause/Stop Light](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/multiple-playing-light.png) |
-| ![Grid View Dark](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/grid-view-dark.png)              | ![Grid View Light](https://raw.githubusercontent.com/Soundux/screenshots/screenshots/grid-view-light.png)              |
+| ![Dark Interface](assets/screenshots/home-dark.png)                  | ![Light Interface](assets/screenshots/home-light.png)                  |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| ![Grid View Dark](assets/screenshots/grid-dark.png)                  | ![Grid View Light](assets/screenshots/grid-light.png)                  |
+| ![Settings Dark](assets/screenshots/settings-dark.png)               | ![Settings Light](assets/screenshots/settings-light.png)               |
+| ![Trim Editor Dark](assets/screenshots/trim-dark.png)                | ![Trim Editor Light](assets/screenshots/trim-light.png)                |
+| ![Audio Recorder Dark](assets/screenshots/recorder-dark.png)         | ![Audio Recorder Light](assets/screenshots/recorder-light.png)         |
+| ![Application Passthrough Dark](assets/screenshots/passthrough-dark.png) | ![Application Passthrough Light](assets/screenshots/passthrough-light.png) |
 
 # 👋 Introduction
 Cuewire (formerly Soundux-mod) is a Linux soundboard and PipeWire audio router based on Soundux.
