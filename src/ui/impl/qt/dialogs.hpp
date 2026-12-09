@@ -10,9 +10,11 @@
 #include <string>
 #include <vector>
 
+class QButtonGroup;
 class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
+class QGroupBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -20,7 +22,9 @@ class QProgressBar;
 class QPushButton;
 class QSlider;
 class QSpinBox;
-class QTabWidget;
+class QStackedWidget;
+class QTimer;
+class QWidget;
 
 namespace Soundux::Objects
 {
@@ -33,9 +37,13 @@ namespace Soundux::Objects
         Q_OBJECT
 
       private:
+        QString targetName;
         QLabel *promptLabel = nullptr;
-        QLabel *sequenceLabel = nullptr;
+        QWidget *keycapStrip = nullptr;
+        QLabel *conflictLabel = nullptr;
         std::vector<int> currentKeys;
+
+        void updateConflictWarning(const std::string &seq);
 
       protected:
         void keyPressEvent(QKeyEvent *event) override;
@@ -97,11 +105,17 @@ namespace Soundux::Objects
       private:
         QtWindow *owner = nullptr;
         QLineEdit *urlEdit = nullptr;
-        QLabel *targetTabLabel = nullptr;
+        QGroupBox *mediaInfoGroup = nullptr;
+        QLabel *infoTitleLabel = nullptr;
+        QLabel *infoMetaLabel = nullptr;
+        QComboBox *targetTabCombo = nullptr;
+        QLineEdit *filenameEdit = nullptr;
+        QLineEdit *startRangeEdit = nullptr;
+        QLineEdit *endRangeEdit = nullptr;
+        QCheckBox *openTrimCheck = nullptr;
         QPushButton *fetchButton = nullptr;
         QPushButton *downloadButton = nullptr;
         QPushButton *cancelButton = nullptr;
-        QLabel *infoLabel = nullptr;
         QProgressBar *progressBar = nullptr;
         QLabel *statusLabel = nullptr;
         bool busy = false;
@@ -124,7 +138,8 @@ namespace Soundux::Objects
 
       private:
         QtWindow *owner = nullptr;
-        QTabWidget *tabWidget = nullptr;
+        QButtonGroup *sidebarGroup = nullptr;
+        QStackedWidget *pageStack = nullptr;
         QComboBox *themeCombo = nullptr;
         QComboBox *viewModeCombo = nullptr;
         QComboBox *backendCombo = nullptr;
@@ -138,6 +153,14 @@ namespace Soundux::Objects
         QDoubleSpinBox *targetDbSpin = nullptr;
         QPushButton *calibrateMicBtn = nullptr;
         QPushButton *analyzeAllBtn = nullptr;
+        QProgressBar *calibProgress = nullptr;
+        QLabel *calibStatusLabel = nullptr;
+        QTimer *calibAnimTimer = nullptr;
+        int calibElapsedMs = 0;
+        QWidget *diagDot = nullptr;
+        QLabel *diagTitleLabel = nullptr;
+        QLabel *diagSubLabel = nullptr;
+        QLabel *diagMicBadge = nullptr;
         QCheckBox *tabHotkeysCheck = nullptr;
         QCheckBox *minimizeTrayCheck = nullptr;
         QCheckBox *deleteTrashCheck = nullptr;
@@ -146,7 +169,11 @@ namespace Soundux::Objects
         QPushButton *pttKeysBtn = nullptr;
 
         void syncFromGlobal();
+        void refreshAudioDiagnostics();
         void applySetting(const std::function<void(Settings &)> &mutator);
+
+      protected:
+        void showEvent(QShowEvent *event) override;
 
       public:
         SettingsDialog(QtWindow *owner, bool trayAvailable, QWidget *parent = nullptr);

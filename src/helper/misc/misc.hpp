@@ -24,11 +24,13 @@ namespace Soundux
 #endif
         bool deleteFile(const std::string &, bool = true);
 
-        bool run(const std::string &program, const std::vector<std::string> &args = {});
+        bool run(const std::string &program, const std::vector<std::string> &args = {}, int timeoutMs = 15000);
         std::pair<std::string, bool> getResultCompact(const std::string &program,
-                                                      const std::vector<std::string> &args = {});
+                                                      const std::vector<std::string> &args = {},
+                                                      int timeoutMs = 15000);
         std::pair<std::vector<std::string>, bool> getResult(const std::string &program,
-                                                            const std::vector<std::string> &args = {});
+                                                            const std::vector<std::string> &args = {},
+                                                            int timeoutMs = 15000);
 
     } // namespace Helpers
 } // namespace Soundux

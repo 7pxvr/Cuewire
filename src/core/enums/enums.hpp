@@ -37,6 +37,7 @@ namespace Soundux
             ModifiedDate_Descending,
             Alphabetical_Ascending,
             Alphabetical_Descending,
+            Custom,
         };
 
         enum class Theme : std::uint8_t

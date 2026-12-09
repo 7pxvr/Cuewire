@@ -11,7 +11,9 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDrag>
 #include <QDragEnterEvent>
+#include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QEvent>
 #include <QFileSystemWatcher>
@@ -34,6 +36,7 @@
 #include <QPainter>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -109,7 +112,7 @@ namespace Soundux::Objects
                 case Enums::ErrorCode::FailedToSetDefaultSource:
                     return QStringLiteral("Failed to set Cuewire as default device");
                 case Enums::ErrorCode::YtdlNotFound:
-                    return QStringLiteral("yt-dlp/youtube-dl or ffmpeg is not installed");
+                    return QStringLiteral("yt-dlp or ffmpeg is not installed");
                 case Enums::ErrorCode::YtdlInvalidUrl:
                     return QStringLiteral("Invalid URL");
                 case Enums::ErrorCode::YtdlInvalidJson:
@@ -340,6 +343,427 @@ namespace Soundux::Objects
             }
         };
 
+        bool hasDroppableAudioUrl(const QList<QUrl> &urls)
+        {
+            std::error_code ec;
+            for (const auto &url : urls)
+            {
+                if (!url.isLocalFile())
+                {
+                    continue;
+                }
+                const std::filesystem::path path(url.toLocalFile().toStdString());
+                if (std::filesystem::is_directory(path, ec) ||
+                    (std::filesystem::is_regular_file(path, ec) &&
+                     (isSupportedAudioPath(path) || isConvertibleAudioPath(path))))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        std::optional<std::uint64_t> effectiveSoundDurationMs(const Sound &sound)
+        {
+            if (sound.endMs && *sound.endMs > 0)
+            {
+                const auto s = sound.startMs.value_or(0);
+                if (*sound.endMs > s)
+                {
+                    const auto endVal = sound.durationMs ? std::min(*sound.endMs, *sound.durationMs) : *sound.endMs;
+                    if (endVal > s)
+                    {
+                        return endVal - s;
+                    }
+                }
+            }
+            if (sound.durationMs && *sound.durationMs > 0)
+            {
+                const auto s = sound.startMs.value_or(0);
+                if (*sound.durationMs > s)
+                {
+                    return *sound.durationMs - s;
+                }
+                return *sound.durationMs;
+            }
+            return std::nullopt;
+        }
+
+        QString formatDurationLabel(std::uint64_t ms)
+        {
+            const std::uint64_t totalSec = std::max<std::uint64_t>(1, (ms + 500) / 1000);
+            const std::uint64_t hours = totalSec / 3600;
+            const std::uint64_t mins = (totalSec % 3600) / 60;
+            const std::uint64_t secs = totalSec % 60;
+            if (hours > 0)
+            {
+                return QStringLiteral("%1:%2:%3")
+                    .arg(hours)
+                    .arg(mins, 2, 10, QLatin1Char('0'))
+                    .arg(secs, 2, 10, QLatin1Char('0'));
+            }
+            return QStringLiteral("%1:%2").arg(mins).arg(secs, 2, 10, QLatin1Char('0'));
+        }
+
+        QString buildGridItemText(const Sound &sound, const std::string &hk)
+        {
+            const bool isTrimmed = sound.startMs.has_value() || sound.endMs.has_value();
+            QString text = (sound.isFavorite ? QStringLiteral("★ ") : QString()) + QString::fromStdString(sound.name);
+            if (isTrimmed)
+            {
+                text += QStringLiteral(" ✂");
+            }
+
+            QStringList meta;
+            if (const auto effMs = effectiveSoundDurationMs(sound))
+            {
+                meta << formatDurationLabel(*effMs);
+            }
+            if (!hk.empty())
+            {
+                meta << (QStringLiteral("[") + QString::fromStdString(hk) + QLatin1Char(']'));
+            }
+            if (!meta.isEmpty())
+            {
+                text += QLatin1Char('\n') + meta.join(QStringLiteral(" · "));
+            }
+            if (sound.localVolume || sound.remoteVolume)
+            {
+                text += QStringLiteral("\n(%1%/%2%)")
+                            .arg(sound.localVolume.value_or(Globals::gSettings.localVolume))
+                            .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
+            }
+            return text;
+        }
+
+        QString buildSoundTooltip(const Sound &sound, const std::string &hk)
+        {
+            QStringList tips;
+            tips << QString::fromStdString(sound.name);
+            if (const auto effMs = effectiveSoundDurationMs(sound))
+            {
+                tips << QObject::tr("Duration: %1").arg(formatDurationLabel(*effMs));
+            }
+            if (!hk.empty())
+            {
+                tips << QObject::tr("Hotkey: %1").arg(QString::fromStdString(hk));
+            }
+            if (sound.localVolume || sound.remoteVolume)
+            {
+                tips << QObject::tr("Volume: Local %1% / Remote %2%")
+                            .arg(sound.localVolume.value_or(Globals::gSettings.localVolume))
+                            .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
+            }
+            if (sound.startMs || sound.endMs)
+            {
+                tips << QObject::tr("Trimmed (%1s - %2)")
+                            .arg(static_cast<double>(sound.startMs.value_or(0)) / 1000.0, 0, 'f', 2)
+                            .arg(sound.endMs
+                                     ? QString::number(static_cast<double>(*sound.endMs) / 1000.0, 'f', 2) +
+                                           QLatin1Char('s')
+                                     : QObject::tr("end"));
+            }
+            if (sound.loudnessDb)
+            {
+                tips << QObject::tr("Measured loudness: %1 dB").arg(*sound.loudnessDb, 0, 'f', 1);
+            }
+            tips << QObject::tr("Tip: Hold & drag to reorder · Middle-click or Shift+Click to preview");
+            return tips.join(QLatin1Char('\n'));
+        }
+
+        class ReorderableTreeWidget : public QTreeWidget
+        {
+            std::function<bool()> canReorderFn;
+            std::function<void(const std::vector<std::uint32_t> &)> reorderedFn;
+            std::function<void(const QList<QUrl> &)> urlDropFn;
+            bool internalDropCompleted = false;
+
+          public:
+            ReorderableTreeWidget(std::function<bool()> canReorder,
+                                  std::function<void(const std::vector<std::uint32_t> &)> onReordered,
+                                  std::function<void(const QList<QUrl> &)> onUrlDrop, QWidget *parent = nullptr)
+                : QTreeWidget(parent), canReorderFn(std::move(canReorder)), reorderedFn(std::move(onReordered)),
+                  urlDropFn(std::move(onUrlDrop))
+            {
+                setDragEnabled(true);
+                setAcceptDrops(true);
+                setDropIndicatorShown(true);
+                setDragDropMode(QAbstractItemView::DragDrop);
+                setDefaultDropAction(Qt::MoveAction);
+                setDragDropOverwriteMode(false);
+                invisibleRootItem()->setFlags(invisibleRootItem()->flags() | Qt::ItemIsDropEnabled);
+            }
+
+          protected:
+            void startDrag(Qt::DropActions supportedActions) override
+            {
+                internalDropCompleted = false;
+                QPointer<ReorderableTreeWidget> self(this);
+                QTreeWidget::startDrag(supportedActions);
+                if (!self)
+                {
+                    return;
+                }
+                if (internalDropCompleted && reorderedFn)
+                {
+                    std::vector<std::uint32_t> orderedIds;
+                    orderedIds.reserve(static_cast<std::size_t>(topLevelItemCount()));
+                    for (int i = 0; i < topLevelItemCount(); ++i)
+                    {
+                        orderedIds.push_back(topLevelItem(i)->data(0, Qt::UserRole).toUInt());
+                    }
+                    reorderedFn(orderedIds);
+                }
+                internalDropCompleted = false;
+            }
+
+            void dragEnterEvent(QDragEnterEvent *event) override
+            {
+                if (event->source() == this)
+                {
+                    if (canReorderFn && canReorderFn())
+                    {
+                        QTreeWidget::dragEnterEvent(event);
+                    }
+                    else
+                    {
+                        event->ignore();
+                    }
+                    return;
+                }
+                if (event->mimeData() && event->mimeData()->hasUrls() &&
+                    hasDroppableAudioUrl(event->mimeData()->urls()))
+                {
+                    event->acceptProposedAction();
+                    return;
+                }
+                event->ignore();
+            }
+
+            void dragMoveEvent(QDragMoveEvent *event) override
+            {
+                if (event->source() == this)
+                {
+                    if (canReorderFn && canReorderFn())
+                    {
+                        QTreeWidget::dragMoveEvent(event);
+                    }
+                    else
+                    {
+                        event->ignore();
+                    }
+                    return;
+                }
+                if (event->mimeData() && event->mimeData()->hasUrls())
+                {
+                    event->acceptProposedAction();
+                    return;
+                }
+                event->ignore();
+            }
+
+            void dropEvent(QDropEvent *event) override
+            {
+                if (event->source() == this)
+                {
+                    if (!canReorderFn || !canReorderFn())
+                    {
+                        event->ignore();
+                        return;
+                    }
+                    event->setDropAction(Qt::MoveAction);
+                    QTreeWidget::dropEvent(event);
+                    if (event->isAccepted())
+                    {
+                        event->setDropAction(Qt::MoveAction);
+                    }
+                    internalDropCompleted = event->isAccepted();
+                    return;
+                }
+                if (event->mimeData() && event->mimeData()->hasUrls() && urlDropFn)
+                {
+                    urlDropFn(event->mimeData()->urls());
+                    event->acceptProposedAction();
+                }
+            }
+        };
+
+        class ReorderableListWidget : public QListWidget
+        {
+            std::function<bool()> canReorderFn;
+            std::function<void(const std::vector<std::uint32_t> &)> reorderedFn;
+            std::function<void(const QList<QUrl> &)> urlDropFn;
+            int dragSourceRow = -1;
+
+          public:
+            ReorderableListWidget(std::function<bool()> canReorder,
+                                  std::function<void(const std::vector<std::uint32_t> &)> onReordered,
+                                  std::function<void(const QList<QUrl> &)> onUrlDrop, QWidget *parent = nullptr)
+                : QListWidget(parent), canReorderFn(std::move(canReorder)), reorderedFn(std::move(onReordered)),
+                  urlDropFn(std::move(onUrlDrop))
+            {
+                setViewMode(QListView::IconMode);
+                setResizeMode(QListView::Adjust);
+                setMovement(QListView::Snap);
+                setWrapping(true);
+                setWordWrap(true);
+                setSpacing(6);
+                setDragEnabled(true);
+                setAcceptDrops(true);
+                setDropIndicatorShown(true);
+                setDragDropMode(QAbstractItemView::DragDrop);
+                setDefaultDropAction(Qt::MoveAction);
+            }
+
+          protected:
+            void startDrag(Qt::DropActions /*supportedActions*/) override
+            {
+                QListWidgetItem *item = currentItem();
+                if (!item && !selectedItems().isEmpty())
+                {
+                    item = selectedItems().front();
+                }
+                if (!item)
+                {
+                    return;
+                }
+
+                QMimeData *md = mimeData({item});
+                if (!md)
+                {
+                    return;
+                }
+
+                dragSourceRow = row(item);
+                auto *drag = new QDrag(this);
+                drag->setMimeData(md);
+                const QRect itemRect = visualItemRect(item).intersected(viewport()->rect());
+                if (itemRect.isValid())
+                {
+                    drag->setPixmap(viewport()->grab(itemRect));
+                }
+
+                QPointer<ReorderableListWidget> self(this);
+                drag->exec(Qt::MoveAction);
+                if (self)
+                {
+                    self->dragSourceRow = -1;
+                }
+            }
+
+            void dragEnterEvent(QDragEnterEvent *event) override
+            {
+                if (event->source() == this)
+                {
+                    if (canReorderFn && canReorderFn())
+                    {
+                        event->setDropAction(Qt::MoveAction);
+                        event->accept();
+                    }
+                    else
+                    {
+                        event->ignore();
+                    }
+                    return;
+                }
+                if (event->mimeData() && event->mimeData()->hasUrls() &&
+                    hasDroppableAudioUrl(event->mimeData()->urls()))
+                {
+                    event->acceptProposedAction();
+                    return;
+                }
+                event->ignore();
+            }
+
+            void dragMoveEvent(QDragMoveEvent *event) override
+            {
+                if (event->source() == this)
+                {
+                    if (canReorderFn && canReorderFn())
+                    {
+                        event->setDropAction(Qt::MoveAction);
+                        event->accept();
+                    }
+                    else
+                    {
+                        event->ignore();
+                    }
+                    return;
+                }
+                if (event->mimeData() && event->mimeData()->hasUrls())
+                {
+                    event->acceptProposedAction();
+                    return;
+                }
+                event->ignore();
+            }
+
+            void dropEvent(QDropEvent *event) override
+            {
+                if (event->source() == this)
+                {
+                    if (!canReorderFn || !canReorderFn() || count() <= 1)
+                    {
+                        event->ignore();
+                        return;
+                    }
+                    int fromRow = dragSourceRow;
+                    if (fromRow < 0 || fromRow >= count())
+                    {
+                        fromRow = currentRow();
+                    }
+                    if (fromRow < 0 || fromRow >= count())
+                    {
+                        event->ignore();
+                        return;
+                    }
+
+                    const QPoint pos = event->position().toPoint();
+                    int insertIdx = count() - 1;
+                    if (QListWidgetItem *target = itemAt(pos))
+                    {
+                        const int targetRow = row(target);
+                        const QRect itemRect = visualItemRect(target);
+                        const bool dropAfter = pos.x() > itemRect.center().x();
+                        insertIdx = targetRow + (dropAfter ? 1 : 0);
+                        if (fromRow < insertIdx)
+                        {
+                            --insertIdx;
+                        }
+                        insertIdx = std::clamp(insertIdx, 0, count() - 1);
+                    }
+
+                    if (insertIdx != fromRow)
+                    {
+                        QListWidgetItem *moved = takeItem(fromRow);
+                        insertItem(insertIdx, moved);
+                        setCurrentItem(moved);
+                        doItemsLayout();
+
+                        if (reorderedFn)
+                        {
+                            std::vector<std::uint32_t> orderedIds;
+                            orderedIds.reserve(static_cast<std::size_t>(count()));
+                            for (int i = 0; i < count(); ++i)
+                            {
+                                orderedIds.push_back(item(i)->data(Qt::UserRole).toUInt());
+                            }
+                            reorderedFn(orderedIds);
+                        }
+                    }
+
+                    event->setDropAction(Qt::MoveAction);
+                    event->accept();
+                    return;
+                }
+                if (event->mimeData() && event->mimeData()->hasUrls() && urlDropFn)
+                {
+                    urlDropFn(event->mimeData()->urls());
+                    event->acceptProposedAction();
+                }
+            }
+        };
+
         class SounduxMainWindow : public QMainWindow
         {
             std::function<bool()> closeHandler;
@@ -417,21 +841,9 @@ namespace Soundux::Objects
                     return;
                 }
 
-                std::error_code ec;
-                for (const auto &url : event->mimeData()->urls())
+                if (hasDroppableAudioUrl(event->mimeData()->urls()))
                 {
-                    if (!url.isLocalFile())
-                    {
-                        continue;
-                    }
-                    const std::filesystem::path path(url.toLocalFile().toStdString());
-                    if (std::filesystem::is_directory(path, ec) ||
-                        (std::filesystem::is_regular_file(path, ec) &&
-                         (isSupportedAudioPath(path) || isConvertibleAudioPath(path))))
-                    {
-                        event->acceptProposedAction();
-                        return;
-                    }
+                    event->acceptProposedAction();
                 }
             }
 
@@ -589,7 +1001,14 @@ namespace Soundux::Objects
 
     QtWindow::~QtWindow()
     {
-        shuttingDown = true;
+        {
+            std::lock_guard<std::mutex> lock(appMutex);
+            shuttingDown = true;
+            if (aliveToken)
+            {
+                aliveToken->store(false);
+            }
+        }
         if (app)
         {
             stopAudioRefresh();
@@ -875,7 +1294,7 @@ namespace Soundux::Objects
                              [this] { openHotkeyOverview(); });
         toolsMenu->addAction(
             themeOrStandardIcon(QStringLiteral("download"), QStyle::SP_ArrowDown, mainWindow.get()),
-            QObject::tr("&Downloader (yt-dlp / youtube-dl)..."), [this] {
+            QObject::tr("&Downloader (yt-dlp)..."), [this] {
                 if (!downloaderDialog)
                 {
                     downloaderDialog = new DownloaderDialog(this, mainWindow.get());
@@ -968,8 +1387,8 @@ namespace Soundux::Objects
         toolbar->addWidget(sequenceModeCombo);
 
         sortModeCombo = new QComboBox(toolbar);
-        sortModeCombo->addItems(
-            {QObject::tr("Newest"), QObject::tr("Oldest"), QObject::tr("A → Z"), QObject::tr("Z → A")});
+        sortModeCombo->addItems({QObject::tr("Newest"), QObject::tr("Oldest"), QObject::tr("A → Z"),
+                                 QObject::tr("Z → A"), QObject::tr("Custom")});
         sortModeCombo->setSizeAdjustPolicy(QComboBox::AdjustToContents);
         sortModeCombo->setToolTip(QObject::tr("Sort sounds"));
         toolbar->addWidget(sortModeCombo);
@@ -1156,10 +1575,31 @@ namespace Soundux::Objects
         // ---- Sound Views Stack ----
         viewStack = new QStackedWidget(central);
 
-        // List View (QTreeWidget)
-        listTree = new QTreeWidget(viewStack);
-        listTree->setColumnCount(4);
-        listTree->setHeaderLabels({QObject::tr("Sound"), QObject::tr("Hotkey"), QObject::tr("Volume"), QStringLiteral("★")});
+        auto canReorderSounds = [this]() -> bool {
+            return !Globals::gData.isOnFavorites && !Globals::gData.getTabs().empty() &&
+                   searchEdit && searchEdit->text().trimmed().isEmpty();
+        };
+        auto onSoundsReordered = [this](const std::vector<std::uint32_t> &orderedIds) {
+            if (Globals::gData.isOnFavorites || Globals::gData.getTabs().empty())
+            {
+                return;
+            }
+            reorderTabSounds(Globals::gSettings.selectedTab, orderedIds);
+            if (sortModeCombo)
+            {
+                const bool old = sortModeCombo->blockSignals(true);
+                sortModeCombo->setCurrentIndex(4);
+                sortModeCombo->blockSignals(old);
+            }
+            updateSoundPlayingIndicators();
+        };
+        auto onViewUrlDrop = [this](const QList<QUrl> &urls) { handleDroppedUrls(urls); };
+
+        // List View (ReorderableTreeWidget)
+        listTree = new ReorderableTreeWidget(canReorderSounds, onSoundsReordered, onViewUrlDrop, viewStack);
+        listTree->setColumnCount(5);
+        listTree->setHeaderLabels({QObject::tr("Sound"), QObject::tr("Duration"), QObject::tr("Hotkey"),
+                                   QObject::tr("Volume"), QStringLiteral("★")});
         listTree->setRootIsDecorated(false);
         listTree->setAlternatingRowColors(true);
         listTree->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -1169,18 +1609,13 @@ namespace Soundux::Objects
         listTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
         listTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
         listTree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
-        listTree->header()->setSectionResizeMode(3, QHeaderView::Fixed);
-        listTree->header()->resizeSection(3, 34);
+        listTree->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
+        listTree->header()->setSectionResizeMode(4, QHeaderView::Fixed);
+        listTree->header()->resizeSection(4, 34);
         viewStack->addWidget(listTree);
 
-        // Grid / Launchpad View (QListWidget)
-        gridList = new QListWidget(viewStack);
-        gridList->setViewMode(QListView::IconMode);
-        gridList->setResizeMode(QListView::Adjust);
-        gridList->setMovement(QListView::Static);
-        gridList->setWrapping(true);
-        gridList->setWordWrap(true);
-        gridList->setSpacing(6);
+        // Grid / Launchpad View (ReorderableListWidget)
+        gridList = new ReorderableListWidget(canReorderSounds, onSoundsReordered, onViewUrlDrop, viewStack);
         gridList->setSelectionMode(QAbstractItemView::SingleSelection);
         gridList->setContextMenuPolicy(Qt::CustomContextMenu);
         gridList->setStyleSheet(QStringLiteral(
@@ -1561,13 +1996,14 @@ namespace Soundux::Objects
             {
                 return;
             }
-            static constexpr Enums::SortMode mapModes[4] = {
+            static constexpr Enums::SortMode mapModes[5] = {
                 Enums::SortMode::ModifiedDate_Descending,
                 Enums::SortMode::ModifiedDate_Ascending,
                 Enums::SortMode::Alphabetical_Ascending,
                 Enums::SortMode::Alphabetical_Descending,
+                Enums::SortMode::Custom,
             };
-            if (idx >= 0 && idx < 4)
+            if (idx >= 0 && idx < 5)
             {
                 setSortMode(Globals::gSettings.selectedTab, mapModes[idx]);
                 rebuildSounds();
@@ -1581,7 +2017,7 @@ namespace Soundux::Objects
                                  return;
                              }
                              const auto id = item->data(0, Qt::UserRole).toUInt();
-                             if (column == 3)
+                             if (column == 4)
                              {
                                  if (auto sound = Globals::gData.getSound(id))
                                  {
@@ -1822,7 +2258,7 @@ namespace Soundux::Objects
     void QtWindow::setupAudioRefresh()
     {
         stopAudioRefresh();
-        if (!app || !Globals::gSettings.autoRefreshAudioDevices)
+        if (!app)
         {
             return;
         }
@@ -1851,7 +2287,7 @@ namespace Soundux::Objects
                 }
                 if (Globals::gAudioBackend && Globals::gAudioBackend->processEvents())
                 {
-                    if (audioDebounceTimer)
+                    if (Globals::gSettings.autoRefreshAudioDevices && audioDebounceTimer)
                     {
                         audioDebounceTimer->start();
                     }
@@ -1867,7 +2303,7 @@ namespace Soundux::Objects
             });
             Fancy::fancy.logTime().message() << "Event-driven PipeWire device monitoring enabled" << std::endl;
         }
-        else
+        else if (Globals::gSettings.autoRefreshAudioDevices)
         {
             audioFallbackTimer = new QTimer(app.get());
             audioFallbackTimer->setInterval(2000);
@@ -1899,7 +2335,7 @@ namespace Soundux::Objects
                     pipewireReconnectTimer->stop();
                     return;
                 }
-                if (auto nextBackend = AudioBackend::createInstance(Enums::BackendType::PipeWire))
+                if (auto nextBackend = AudioBackend::createInstance(Enums::BackendType::PipeWire, false))
                 {
                     pipewireReconnectTimer->stop();
                     if (Globals::gAudioBackend)
@@ -1907,10 +2343,19 @@ namespace Soundux::Objects
                         Globals::gAudioBackend->destroy();
                     }
                     Globals::gAudioBackend = std::move(nextBackend);
+                    if (Globals::gSettings.useAsDefaultDevice)
+                    {
+                        Globals::gAudioBackend->useAsDefault();
+                    }
                     Globals::gAudio.setup();
+                    syncControlsFromSettings();
                     setupAudioRefresh();
                     refreshAudioApps(true);
                     showStatusMessage(QObject::tr("Reconnected to PipeWire"), false);
+                }
+                else
+                {
+                    Globals::gSettings.audioBackend = Enums::BackendType::PipeWire;
                 }
             });
         }
@@ -1940,7 +2385,7 @@ namespace Soundux::Objects
         if (pipewireReconnectTimer)
         {
             pipewireReconnectTimer->stop();
-            delete pipewireReconnectTimer;
+            pipewireReconnectTimer->deleteLater();
             pipewireReconnectTimer = nullptr;
         }
     }
@@ -1971,6 +2416,42 @@ namespace Soundux::Objects
         signature << "d:" << Globals::gSettings.useAsDefaultDevice << ";m:" << Globals::gSettings.allowMultipleOutputs
                   << ';';
 
+        if (Globals::gAudioBackend)
+        {
+            const auto playing = Globals::gAudio.getPlayingSounds();
+            const bool hasActiveRemote =
+                std::any_of(playing.begin(), playing.end(), [](const PlayingSound &s) { return s.isRemote; }) ||
+                !Globals::gAudioBackend->currentlyPassedThrough().empty();
+            if (hasActiveRemote)
+            {
+                if (Globals::gSettings.useAsDefaultDevice)
+                {
+                    for (const auto &output : outputs)
+                    {
+                        const QString appLower = QString::fromStdString(output->application).toLower();
+                        if (output->isActive && !appLower.contains(QLatin1String("soundux")) &&
+                            !appLower.contains(QLatin1String("cuewire")))
+                        {
+                            if (auto recApp = Globals::gAudioBackend->getRecordingApp(output->application))
+                            {
+                                Globals::gAudioBackend->inputSoundTo(recApp);
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    for (const auto &selected : Globals::gSettings.outputs)
+                    {
+                        if (auto recApp = Globals::gAudioBackend->getRecordingApp(selected))
+                        {
+                            Globals::gAudioBackend->inputSoundTo(recApp);
+                        }
+                    }
+                }
+            }
+        }
+
         auto nextSig = signature.str();
         if (!force && nextSig == audioAppSignature)
         {
@@ -1990,37 +2471,6 @@ namespace Soundux::Objects
             if (defaultOutput != outputs.end())
             {
                 Globals::gSettings.outputs.emplace_back((*defaultOutput)->application);
-            }
-        }
-
-        if (const auto playing = Globals::gAudio.getPlayingSounds();
-            Globals::gAudioBackend &&
-            std::any_of(playing.begin(), playing.end(), [](const PlayingSound &s) { return !s.playbackDevice.isDefault; }))
-        {
-            if (Globals::gSettings.useAsDefaultDevice)
-            {
-                for (const auto &output : outputs)
-                {
-                    const QString appLower = QString::fromStdString(output->application).toLower();
-                    if (output->isActive && !appLower.contains(QLatin1String("soundux")) &&
-                        !appLower.contains(QLatin1String("cuewire")))
-                    {
-                        if (auto recApp = Globals::gAudioBackend->getRecordingApp(output->application))
-                        {
-                            Globals::gAudioBackend->inputSoundTo(recApp);
-                        }
-                    }
-                }
-            }
-            else
-            {
-                for (const auto &selected : Globals::gSettings.outputs)
-                {
-                    if (auto recApp = Globals::gAudioBackend->getRecordingApp(selected))
-                    {
-                        Globals::gAudioBackend->inputSoundTo(recApp);
-                    }
-                }
             }
         }
 
@@ -2371,38 +2821,13 @@ namespace Soundux::Objects
             }
         }
 
-        auto buildTooltip = [](const Sound &sound, const std::string &hk) -> QString {
-            QStringList tips;
-            tips << QString::fromStdString(sound.name);
-            if (!hk.empty())
-            {
-                tips << QObject::tr("Hotkey: %1").arg(QString::fromStdString(hk));
-            }
-            if (sound.localVolume || sound.remoteVolume)
-            {
-                tips << QObject::tr("Volume: Local %1% / Remote %2%")
-                            .arg(sound.localVolume.value_or(Globals::gSettings.localVolume))
-                            .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
-            }
-            if (sound.startMs || sound.endMs)
-            {
-                tips << QObject::tr("Trimmed (%1s - %2)")
-                            .arg(static_cast<double>(sound.startMs.value_or(0)) / 1000.0, 0, 'f', 2)
-                            .arg(sound.endMs
-                                     ? QString::number(static_cast<double>(*sound.endMs) / 1000.0, 'f', 2) +
-                                           QLatin1Char('s')
-                                     : QObject::tr("end"));
-            }
-            if (sound.loudnessDb)
-            {
-                tips << QObject::tr("Measured loudness: %1 dB").arg(*sound.loudnessDb, 0, 'f', 1);
-            }
-            tips << QObject::tr("Tip: Middle-click or Shift+Click to preview locally");
-            return tips.join(QLatin1Char('\n'));
-        };
+        const bool canReorderNow =
+            !Globals::gData.isOnFavorites && !Globals::gData.getTabs().empty() && query.isEmpty();
 
         // Populate list view
         listTree->clear();
+        listTree->setDragEnabled(canReorderNow);
+        bool anyMissingDuration = false;
         for (const auto &sound : sounds)
         {
             const auto hk = Globals::gHotKeys.getKeySequence(sound.hotkeys);
@@ -2413,6 +2838,13 @@ namespace Soundux::Objects
                 displayName += QStringLiteral("  ✂");
             }
 
+            const auto effMs = effectiveSoundDurationMs(sound);
+            if (!sound.durationMs)
+            {
+                anyMissingDuration = true;
+            }
+            const QString durText = effMs ? formatDurationLabel(*effMs) : QStringLiteral("—");
+
             QString volText;
             if (sound.localVolume || sound.remoteVolume)
             {
@@ -2421,14 +2853,17 @@ namespace Soundux::Objects
                               .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
             }
             auto *item = new QTreeWidgetItem(listTree);
+            item->setFlags((item->flags() | Qt::ItemIsDragEnabled) & ~Qt::ItemIsDropEnabled);
             item->setText(0, displayName);
-            item->setText(1, QString::fromStdString(hk));
-            item->setText(2, volText);
-            item->setText(3, sound.isFavorite ? QStringLiteral("★") : QStringLiteral("☆"));
-            item->setTextAlignment(3, Qt::AlignCenter);
+            item->setText(1, durText);
+            item->setTextAlignment(1, Qt::AlignRight | Qt::AlignVCenter);
+            item->setText(2, QString::fromStdString(hk));
+            item->setText(3, volText);
+            item->setText(4, sound.isFavorite ? QStringLiteral("★") : QStringLiteral("☆"));
+            item->setTextAlignment(4, Qt::AlignCenter);
             item->setSizeHint(0, QSize(0, 28));
-            const QString tip = buildTooltip(sound, hk);
-            for (int c = 0; c < 4; ++c)
+            const QString tip = buildSoundTooltip(sound, hk);
+            for (int c = 0; c < 5; ++c)
             {
                 item->setToolTip(c, tip);
             }
@@ -2437,33 +2872,18 @@ namespace Soundux::Objects
 
         // Populate grid / launchpad view
         gridList->clear();
+        gridList->setDragEnabled(canReorderNow);
         const bool isLaunchpad = Globals::gSettings.viewMode == Enums::ViewMode::EmulatedLaunchpad;
         gridList->setGridSize(isLaunchpad ? QSize(124, 96) : QSize(196, 80));
         gridList->setIconSize(QSize(20, 20));
         for (const auto &sound : sounds)
         {
             const auto hk = Globals::gHotKeys.getKeySequence(sound.hotkeys);
-            const bool isTrimmed = sound.startMs.has_value() || sound.endMs.has_value();
-            QString text = (sound.isFavorite ? QStringLiteral("★ ") : QString()) + QString::fromStdString(sound.name);
-            if (isTrimmed)
-            {
-                text += QStringLiteral(" ✂");
-            }
-            if (!hk.empty())
-            {
-                text += QStringLiteral("\n[") + QString::fromStdString(hk) + QLatin1Char(']');
-            }
-            if (sound.localVolume || sound.remoteVolume)
-            {
-                text += QStringLiteral("\n(%1%/%2%)")
-                            .arg(sound.localVolume.value_or(Globals::gSettings.localVolume))
-                            .arg(sound.remoteVolume.value_or(Globals::gSettings.remoteVolume));
-            }
-            auto *item = new QListWidgetItem(text, gridList);
+            auto *item = new QListWidgetItem(buildGridItemText(sound, hk), gridList);
             item->setData(Qt::UserRole, static_cast<unsigned int>(sound.id));
             item->setTextAlignment(isLaunchpad ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter));
             item->setSizeHint(isLaunchpad ? QSize(116, 88) : QSize(188, 72));
-            item->setToolTip(buildTooltip(sound, hk));
+            item->setToolTip(buildSoundTooltip(sound, hk));
         }
 
         if (sounds.empty())
@@ -2497,6 +2917,152 @@ namespace Soundux::Objects
             viewStack->setCurrentIndex(Globals::gSettings.viewMode == Enums::ViewMode::List ? 0 : 1);
         }
         updateSoundPlayingIndicators();
+
+        if (anyMissingDuration)
+        {
+            probeMissingDurationsAsync();
+        }
+    }
+
+    void QtWindow::updateSoundDurationInViews(std::uint32_t soundId, std::uint64_t durationMs)
+    {
+        auto soundOpt = Globals::gData.getSound(soundId);
+        if (!soundOpt)
+        {
+            return;
+        }
+        Sound sound = soundOpt->get();
+        sound.durationMs = durationMs;
+        const auto hk = Globals::gHotKeys.getKeySequence(sound.hotkeys);
+        const auto effMs = effectiveSoundDurationMs(sound);
+        const QString durText = effMs ? formatDurationLabel(*effMs) : QStringLiteral("—");
+        const QString tip = buildSoundTooltip(sound, hk);
+
+        if (listTree)
+        {
+            for (int i = 0; i < listTree->topLevelItemCount(); ++i)
+            {
+                auto *item = listTree->topLevelItem(i);
+                if (item->data(0, Qt::UserRole).toUInt() == soundId)
+                {
+                    item->setText(1, durText);
+                    for (int c = 0; c < 5; ++c)
+                    {
+                        item->setToolTip(c, tip);
+                    }
+                    break;
+                }
+            }
+        }
+        if (gridList)
+        {
+            const QString gridText = buildGridItemText(sound, hk);
+            for (int i = 0; i < gridList->count(); ++i)
+            {
+                auto *item = gridList->item(i);
+                if (item->data(Qt::UserRole).toUInt() == soundId)
+                {
+                    item->setText(gridText);
+                    item->setToolTip(tip);
+                    break;
+                }
+            }
+        }
+    }
+
+    void QtWindow::probeMissingDurationsAsync()
+    {
+        if (durationProbeRunning.exchange(true))
+        {
+            return;
+        }
+
+        std::vector<std::pair<std::uint32_t, std::string>> targets;
+        const auto tabs = Globals::gData.getTabs();
+        for (const auto &tab : tabs)
+        {
+            if (tab.id == Globals::gSettings.selectedTab)
+            {
+                for (const auto &s : tab.sounds)
+                {
+                    if (!s.durationMs)
+                    {
+                        targets.emplace_back(s.id, s.path);
+                    }
+                }
+            }
+        }
+        for (const auto &tab : tabs)
+        {
+            if (tab.id != Globals::gSettings.selectedTab)
+            {
+                for (const auto &s : tab.sounds)
+                {
+                    if (!s.durationMs)
+                    {
+                        targets.emplace_back(s.id, s.path);
+                    }
+                }
+            }
+        }
+
+        if (targets.empty())
+        {
+            durationProbeRunning.store(false);
+            return;
+        }
+
+        auto alive = aliveToken;
+        std::thread([this, alive, targets = std::move(targets)]() mutable {
+            std::vector<std::pair<std::uint32_t, std::uint64_t>> batch;
+            batch.reserve(12);
+
+            auto flushBatch = [this, &alive, &batch]() {
+                if (batch.empty() || !alive || !alive->load())
+                {
+                    batch.clear();
+                    return;
+                }
+                auto moved = std::move(batch);
+                batch.clear();
+                invokeOnMainThread([this, alive, moved = std::move(moved)]() {
+                    if (!alive || !alive->load() || shuttingDown)
+                    {
+                        return;
+                    }
+                    for (const auto &[id, ms] : moved)
+                    {
+                        if (auto s = Globals::gData.getSound(id))
+                        {
+                            s->get().durationMs = ms;
+                        }
+                        updateSoundDurationInViews(id, ms);
+                    }
+                });
+            };
+
+            for (const auto &[id, path] : targets)
+            {
+                if (!alive || !alive->load())
+                {
+                    break;
+                }
+                if (auto ms = Audio::getDurationMs(path))
+                {
+                    batch.emplace_back(id, *ms);
+                    if (batch.size() >= 12)
+                    {
+                        flushBatch();
+                    }
+                }
+            }
+            flushBatch();
+
+            if (alive && alive->load())
+            {
+                invokeOnMainThread([this] { durationProbeRunning.store(false); });
+            }
+        }).detach();
     }
 
     void QtWindow::handleAddTabResult(const std::vector<Tab> &addedTabs)
@@ -2668,7 +3234,7 @@ namespace Soundux::Objects
             QFont f = item->font(0);
             f.setBold(active);
             item->setFont(0, f);
-            for (int col = 0; col < 4; ++col)
+            for (int col = 0; col < 5; ++col)
             {
                 item->setBackground(col, active ? listActiveBrush : QBrush());
             }
@@ -2776,6 +3342,9 @@ namespace Soundux::Objects
                         break;
                     case Enums::SortMode::Alphabetical_Descending:
                         comboIdx = 3;
+                        break;
+                    case Enums::SortMode::Custom:
+                        comboIdx = 4;
                         break;
                 }
                 blockAndSet(sortModeCombo, [&] { sortModeCombo->setCurrentIndex(comboIdx); });
@@ -3708,7 +4277,8 @@ namespace Soundux::Objects
                 switchOnConnectBanner->setVisible(false);
             }
         }
-        if (rtn.autoRefreshAudioDevices != oldAutoRefresh || rtn.audioBackend != oldBackend)
+        if (rtn.autoRefreshAudioDevices != oldAutoRefresh || newSettings.audioBackend != oldBackend ||
+            rtn.audioBackend != oldBackend)
         {
             setupAudioRefresh();
         }

@@ -2,6 +2,7 @@
 #include "soundpad_dialogs.hpp"
 #include "qt_window.hpp"
 #include <QAbstractItemView>
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QCloseEvent>
 #include <QComboBox>
@@ -9,20 +10,25 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QFrame>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPalette>
 #include <QProcess>
 #include <QPushButton>
+#include <QShortcut>
+#include <QStyledItemDelegate>
 #include <QTimer>
 #include <QToolButton>
 #include <QTreeWidget>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <core/global/globals.hpp>
@@ -31,6 +37,7 @@
 #include <helper/misc/misc.hpp>
 #include <map>
 #include <set>
+#include <sstream>
 #include <thread>
 
 namespace Soundux::Objects
@@ -55,6 +62,40 @@ namespace Soundux::Objects
                 ++front;
             }
             return value.substr(front);
+        }
+
+        QString resolvePactlDescription(const char *kind, const std::string &nodeName)
+        {
+            if (nodeName.empty())
+            {
+                return {};
+            }
+            auto [listing, ok] = Helpers::getResultCompact("pactl", {"list", kind}, 5000);
+            if (!ok || listing.empty())
+            {
+                return QString::fromStdString(nodeName);
+            }
+            std::istringstream iss(listing);
+            std::string line;
+            bool matched = false;
+            while (std::getline(iss, line))
+            {
+                const auto trimmed = trimWhitespace(line);
+                if (trimmed.rfind("Name: ", 0) == 0)
+                {
+                    matched = (trimmed.substr(6) == nodeName);
+                }
+                else if (matched && trimmed.rfind("Description: ", 0) == 0)
+                {
+                    const auto desc = trimWhitespace(trimmed.substr(13));
+                    if (!desc.empty())
+                    {
+                        return QString::fromStdString(desc);
+                    }
+                    break;
+                }
+            }
+            return QString::fromStdString(nodeName);
         }
 
         std::filesystem::path makeUniqueOutputPath(const std::filesystem::path &dir, const std::string &baseName,
@@ -90,32 +131,154 @@ namespace Soundux::Objects
             }
             return QIcon::fromTheme(QString::fromStdString(iconSpec));
         }
+
+        class KeycapDelegate : public QStyledItemDelegate
+        {
+          public:
+            using QStyledItemDelegate::QStyledItemDelegate;
+
+            void paint(QPainter *painter, const QStyleOptionViewItem &option, const QModelIndex &index) const override
+            {
+                const QString text = index.data(Qt::DisplayRole).toString().trimmed();
+                if (text.isEmpty() || text == QObject::tr("Not set"))
+                {
+                    QStyledItemDelegate::paint(painter, option, index);
+                    return;
+                }
+
+                QStyleOptionViewItem opt(option);
+                initStyleOption(&opt, index);
+                opt.text.clear();
+                if (const QWidget *w = opt.widget; w && w->style())
+                {
+                    w->style()->drawControl(QStyle::CE_ItemViewItem, &opt, painter, w);
+                }
+
+                const QStringList parts = text.split(QStringLiteral("+"), Qt::SkipEmptyParts);
+                painter->save();
+                painter->setRenderHint(QPainter::Antialiasing, true);
+
+                QFont capFont = opt.font;
+                if (capFont.pointSize() > 9)
+                {
+                    capFont.setPointSize(capFont.pointSize() - 1);
+                }
+                capFont.setBold(true);
+                painter->setFont(capFont);
+
+                const QFontMetrics fm(capFont);
+                const bool selected = (opt.state & QStyle::State_Selected);
+                const QColor bgCol =
+                    selected ? opt.palette.color(QPalette::Highlight).darker(125) : opt.palette.color(QPalette::Button);
+                const QColor borderCol =
+                    selected ? opt.palette.color(QPalette::HighlightedText) : opt.palette.color(QPalette::Mid);
+                const QColor textCol =
+                    selected ? opt.palette.color(QPalette::HighlightedText) : opt.palette.color(QPalette::ButtonText);
+                const QColor plusCol =
+                    selected ? opt.palette.color(QPalette::HighlightedText) : opt.palette.color(QPalette::PlaceholderText);
+
+                int x = opt.rect.left() + 6;
+                const int capH = std::min(opt.rect.height() - 6, fm.height() + 4);
+                const int y = opt.rect.top() + (opt.rect.height() - capH) / 2;
+
+                for (int i = 0; i < parts.size(); ++i)
+                {
+                    const QString cap = parts[i].trimmed();
+                    if (cap.isEmpty())
+                    {
+                        continue;
+                    }
+                    if (i > 0)
+                    {
+                        const int plusW = fm.horizontalAdvance(QStringLiteral("+")) + 4;
+                        painter->setPen(plusCol);
+                        painter->drawText(QRect(x, y, plusW, capH), Qt::AlignCenter, QStringLiteral("+"));
+                        x += plusW;
+                    }
+                    const int capW = std::max(22, fm.horizontalAdvance(cap) + 12);
+                    const QRectF capRect(static_cast<qreal>(x) + 0.5, static_cast<qreal>(y) + 0.5,
+                                         static_cast<qreal>(capW) - 1.0, static_cast<qreal>(capH) - 1.0);
+                    painter->setPen(QPen(borderCol, 1.0));
+                    painter->setBrush(bgCol);
+                    painter->drawRoundedRect(capRect, 4.0, 4.0);
+                    painter->setPen(textCol);
+                    painter->drawText(capRect, Qt::AlignCenter, cap);
+                    x += capW + 2;
+                }
+
+                painter->restore();
+            }
+
+            QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override
+            {
+                QSize s = QStyledItemDelegate::sizeHint(option, index);
+                const QString text = index.data(Qt::DisplayRole).toString().trimmed();
+                if (!text.isEmpty() && text != QObject::tr("Not set"))
+                {
+                    const QStringList parts = text.split(QStringLiteral("+"), Qt::SkipEmptyParts);
+                    int w = 12;
+                    for (int i = 0; i < parts.size(); ++i)
+                    {
+                        if (i > 0)
+                        {
+                            w += option.fontMetrics.horizontalAdvance(QStringLiteral("+")) + 4;
+                        }
+                        w += std::max(22, option.fontMetrics.horizontalAdvance(parts[i].trimmed()) + 14) + 2;
+                    }
+                    s.setWidth(std::max(s.width(), w));
+                }
+                s.setHeight(std::max(s.height(), 28));
+                return s;
+            }
+        };
     } // namespace
 
     // ======================== WaveformWidget ========================
 
     WaveformWidget::WaveformWidget(QWidget *parent) : QWidget(parent)
     {
-        setMinimumSize(460, 140);
+        setMinimumSize(480, 164);
         setMouseTracking(true);
+    }
+
+    double WaveformWidget::visibleDurationMs() const
+    {
+        if (durationMs == 0)
+        {
+            return 1.0;
+        }
+        return static_cast<double>(durationMs) / std::clamp(zoom, 1.0, 6.0);
+    }
+
+    double WaveformWidget::viewStartMs() const
+    {
+        if (durationMs == 0 || zoom <= 1.0)
+        {
+            return 0.0;
+        }
+        const double maxOffset = std::max(0.0, static_cast<double>(durationMs) - visibleDurationMs());
+        return std::clamp(viewOffsetMs, 0.0, maxOffset);
     }
 
     int WaveformWidget::msToX(std::uint64_t ms) const
     {
-        const int usable = std::max(1, width() - 16);
+        const int usable = std::max(1, width() - 24);
         if (durationMs == 0)
         {
-            return 8;
+            return 12;
         }
-        const double ratio = std::clamp(static_cast<double>(ms) / static_cast<double>(durationMs), 0.0, 1.0);
-        return 8 + static_cast<int>(std::round(ratio * usable));
+        const double vs = viewStartMs();
+        const double span = visibleDurationMs();
+        const double ratio = (static_cast<double>(ms) - vs) / std::max(1.0, span);
+        return 12 + static_cast<int>(std::round(ratio * usable));
     }
 
     std::uint64_t WaveformWidget::xToMs(int x) const
     {
-        const int usable = std::max(1, width() - 16);
-        const double ratio = std::clamp(static_cast<double>(x - 8) / static_cast<double>(usable), 0.0, 1.0);
-        return static_cast<std::uint64_t>(std::round(ratio * static_cast<double>(durationMs)));
+        const int usable = std::max(1, width() - 24);
+        const double ratio = static_cast<double>(x - 12) / static_cast<double>(usable);
+        const double raw = viewStartMs() + ratio * visibleDurationMs();
+        return static_cast<std::uint64_t>(std::round(std::clamp(raw, 0.0, static_cast<double>(durationMs))));
     }
 
     void WaveformWidget::setWaveform(std::vector<float> data, std::uint64_t totalDurationMs)
@@ -140,6 +303,32 @@ namespace Soundux::Objects
         update();
     }
 
+    void WaveformWidget::setZoom(double z)
+    {
+        const double clamped = std::clamp(z, 1.0, 6.0);
+        if (std::abs(clamped - zoom) > 0.001)
+        {
+            zoom = clamped;
+            if (zoom <= 1.0)
+            {
+                viewOffsetMs = 0.0;
+            }
+            else
+            {
+                const double maxOffset = std::max(0.0, static_cast<double>(durationMs) - visibleDurationMs());
+                viewOffsetMs = std::clamp(viewOffsetMs, 0.0, maxOffset);
+            }
+            update();
+            emit zoomChanged(zoom);
+        }
+    }
+
+    void WaveformWidget::setPlayheadMs(std::optional<std::uint64_t> ms)
+    {
+        playheadMs = ms;
+        update();
+    }
+
     void WaveformWidget::applyDragX(int x)
     {
         if (durationMs == 0 || dragTarget == DragTarget::None)
@@ -157,12 +346,30 @@ namespace Soundux::Objects
         {
             endMs = std::clamp(posMs, std::min(durationMs, startMs + minGap), durationMs);
         }
+        else if (dragTarget == DragTarget::Window)
+        {
+            const std::uint64_t winLen = (endMs > startMs) ? (endMs - startMs) : minGap;
+            const std::int64_t delta = static_cast<std::int64_t>(posMs) - static_cast<std::int64_t>(dragAnchorMs);
+            const std::int64_t maxStart = static_cast<std::int64_t>(durationMs > winLen ? (durationMs - winLen) : 0);
+            const std::int64_t nextStart =
+                std::clamp<std::int64_t>(static_cast<std::int64_t>(dragWindowStartMs) + delta, 0, maxStart);
+            startMs = static_cast<std::uint64_t>(nextStart);
+            endMs = std::min(durationMs, startMs + winLen);
+        }
         update();
         emit rangeChanged(startMs, endMs);
     }
 
     void WaveformWidget::mousePressEvent(QMouseEvent *event)
     {
+        if (event->button() == Qt::MiddleButton && durationMs > 0 && zoom > 1.0)
+        {
+            dragTarget = DragTarget::Pan;
+            dragPanStartX = static_cast<int>(event->position().x());
+            dragPanStartOffsetMs = viewStartMs();
+            setCursor(Qt::ClosedHandCursor);
+            return;
+        }
         if (event->button() != Qt::LeftButton || durationMs == 0)
         {
             QWidget::mousePressEvent(event);
@@ -172,12 +379,42 @@ namespace Soundux::Objects
         const int x = static_cast<int>(event->position().x());
         const int sx = msToX(startMs);
         const int ex = msToX(endMs);
-        dragTarget = (std::abs(x - sx) <= std::abs(x - ex)) ? DragTarget::Start : DragTarget::End;
-        applyDragX(x);
+        if (std::abs(x - sx) <= 10)
+        {
+            dragTarget = DragTarget::Start;
+            applyDragX(x);
+        }
+        else if (std::abs(x - ex) <= 10)
+        {
+            dragTarget = DragTarget::End;
+            applyDragX(x);
+        }
+        else if (x > sx + 10 && x < ex - 10)
+        {
+            dragTarget = DragTarget::Window;
+            dragAnchorMs = xToMs(x);
+            dragWindowStartMs = startMs;
+            setCursor(Qt::ClosedHandCursor);
+        }
+        else
+        {
+            dragTarget = (std::abs(x - sx) <= std::abs(x - ex)) ? DragTarget::Start : DragTarget::End;
+            applyDragX(x);
+        }
     }
 
     void WaveformWidget::mouseMoveEvent(QMouseEvent *event)
     {
+        if (dragTarget == DragTarget::Pan)
+        {
+            const int usable = std::max(1, width() - 24);
+            const int dx = static_cast<int>(event->position().x()) - dragPanStartX;
+            const double deltaMs = (static_cast<double>(dx) / static_cast<double>(usable)) * visibleDurationMs();
+            const double maxOffset = std::max(0.0, static_cast<double>(durationMs) - visibleDurationMs());
+            viewOffsetMs = std::clamp(dragPanStartOffsetMs - deltaMs, 0.0, maxOffset);
+            update();
+            return;
+        }
         if (dragTarget != DragTarget::None)
         {
             applyDragX(static_cast<int>(event->position().x()));
@@ -189,9 +426,13 @@ namespace Soundux::Objects
             const int x = static_cast<int>(event->position().x());
             const int sx = msToX(startMs);
             const int ex = msToX(endMs);
-            if (std::abs(x - sx) <= 8 || std::abs(x - ex) <= 8)
+            if (std::abs(x - sx) <= 10 || std::abs(x - ex) <= 10)
             {
                 setCursor(Qt::SizeHorCursor);
+            }
+            else if (x > sx + 10 && x < ex - 10)
+            {
+                setCursor(Qt::OpenHandCursor);
             }
             else
             {
@@ -202,25 +443,73 @@ namespace Soundux::Objects
 
     void WaveformWidget::mouseReleaseEvent(QMouseEvent *event)
     {
-        if (event->button() == Qt::LeftButton && dragTarget != DragTarget::None)
+        if ((event->button() == Qt::LeftButton || event->button() == Qt::MiddleButton) &&
+            dragTarget != DragTarget::None)
         {
             dragTarget = DragTarget::None;
+            unsetCursor();
             update();
             return;
         }
         QWidget::mouseReleaseEvent(event);
     }
 
+    void WaveformWidget::wheelEvent(QWheelEvent *event)
+    {
+        if (durationMs == 0)
+        {
+            QWidget::wheelEvent(event);
+            return;
+        }
+        const int deltaY = event->angleDelta().y();
+        const int deltaX = event->angleDelta().x();
+        if (event->modifiers() & Qt::ControlModifier)
+        {
+            if (deltaY != 0)
+            {
+                const int usable = std::max(1, width() - 24);
+                const double ratio =
+                    std::clamp((event->position().x() - 12.0) / static_cast<double>(usable), 0.0, 1.0);
+                const double anchorMs = viewStartMs() + ratio * visibleDurationMs();
+                const double nextZoom = std::clamp(zoom + (deltaY > 0 ? 0.5 : -0.5), 1.0, 6.0);
+                if (std::abs(nextZoom - zoom) > 0.001)
+                {
+                    zoom = nextZoom;
+                    const double nextSpan = visibleDurationMs();
+                    const double maxOffset = std::max(0.0, static_cast<double>(durationMs) - nextSpan);
+                    viewOffsetMs = (zoom <= 1.0) ? 0.0 : std::clamp(anchorMs - ratio * nextSpan, 0.0, maxOffset);
+                    update();
+                    emit zoomChanged(zoom);
+                }
+                event->accept();
+                return;
+            }
+        }
+        else if (zoom > 1.0 && (deltaX != 0 || deltaY != 0))
+        {
+            const int panDelta = (deltaX != 0) ? deltaX : deltaY;
+            const double span = visibleDurationMs();
+            const double step = span * 0.15;
+            const double maxOffset = std::max(0.0, static_cast<double>(durationMs) - span);
+            viewOffsetMs = std::clamp(viewStartMs() - (panDelta > 0 ? step : -step), 0.0, maxOffset);
+            update();
+            event->accept();
+            return;
+        }
+        QWidget::wheelEvent(event);
+    }
+
     void WaveformWidget::paintEvent(QPaintEvent *)
     {
         QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, false);
+        p.setRenderHint(QPainter::Antialiasing, true);
 
-        const QRect area = rect().adjusted(8, 8, -8, -8);
-        p.fillRect(rect(), palette().color(QPalette::Base));
-        p.setPen(palette().color(QPalette::Mid));
-        p.drawRect(rect().adjusted(0, 0, -1, -1));
+        const QRectF frameRect = QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5);
+        p.setPen(QPen(palette().color(QPalette::Mid), 1.0));
+        p.setBrush(palette().color(QPalette::Base));
+        p.drawRoundedRect(frameRect, 4.0, 4.0);
 
+        const QRect area = rect().adjusted(12, 26, -12, -12);
         if (peaks.empty() || durationMs == 0 || area.width() <= 0 || area.height() <= 0)
         {
             p.setPen(palette().color(QPalette::PlaceholderText));
@@ -228,12 +517,12 @@ namespace Soundux::Objects
             return;
         }
 
-        const int startX = msToX(startMs);
-        const int endX = msToX(endMs);
+        const int startX = std::clamp(msToX(startMs), area.left(), area.right());
+        const int endX = std::clamp(msToX(endMs), area.left(), area.right());
 
         // Highlight active region
         QColor activeBg = palette().color(QPalette::Highlight);
-        activeBg.setAlpha(35);
+        activeBg.setAlpha(28);
         if (endX > startX)
         {
             p.fillRect(QRect(startX, area.top(), endX - startX, area.height()), activeBg);
@@ -241,40 +530,87 @@ namespace Soundux::Objects
 
         // Draw center axis
         const int midY = area.center().y();
-        p.setPen(palette().color(QPalette::Midlight));
+        QColor axisCol = palette().color(QPalette::Mid);
+        axisCol.setAlpha(110);
+        p.setPen(QPen(axisCol, 1.0));
         p.drawLine(area.left(), midY, area.right(), midY);
 
-        // Draw peak bars
-        const int halfH = std::max(2, area.height() / 2 - 4);
+        // Draw rounded peak bars
+        const int halfH = std::max(3, area.height() / 2 - 4);
         const QColor activeWave = palette().color(QPalette::Highlight);
-        const QColor mutedWave = palette().color(QPalette::Mid);
+        QColor mutedWave = palette().color(QPalette::PlaceholderText);
+        mutedWave.setAlpha(120);
 
-        const int barCount = static_cast<int>(peaks.size());
-        for (int i = 0; i < area.width(); ++i)
+        const double vs = viewStartMs();
+        const double span = visibleDurationMs();
+        constexpr int step = 4;
+        p.setPen(Qt::NoPen);
+        for (int px = area.left(); px <= area.right(); px += step)
         {
+            const double norm = static_cast<double>(px - area.left()) / std::max(1, area.width());
+            const double msAtX = vs + norm * span;
             const std::size_t idx = std::min<std::size_t>(
-                peaks.size() - 1, static_cast<std::size_t>((i * barCount) / std::max(1, area.width())));
-            const int px = area.left() + i;
-            const int barH = std::max(1, static_cast<int>(std::round(peaks[idx] * static_cast<float>(halfH))));
-            const bool inside = (px >= startX && px <= endX);
-            p.setPen(inside ? activeWave : mutedWave);
-            p.drawLine(px, midY - barH, px, midY + barH);
+                peaks.size() - 1,
+                static_cast<std::size_t>((msAtX / static_cast<double>(durationMs)) * static_cast<double>(peaks.size())));
+            const int barH = std::max(2, static_cast<int>(std::round(peaks[idx] * static_cast<float>(halfH))));
+            const bool inside = (msAtX >= static_cast<double>(startMs) && msAtX <= static_cast<double>(endMs));
+            p.setBrush(inside ? activeWave : mutedWave);
+            p.drawRoundedRect(QRectF(static_cast<qreal>(px) - 1.25, static_cast<qreal>(midY - barH), 2.5,
+                                     static_cast<qreal>(barH * 2)),
+                              1.25, 1.25);
         }
 
-        // Draw Start / End handles
-        auto drawHandle = [&](int hx, const QString &tag, bool alignRight) {
-            QColor lineCol = palette().color(QPalette::Highlight).darker(115);
-            p.setPen(QPen(lineCol, 2));
+        // Dim outside regions
+        QColor dimOverlay = palette().color(QPalette::Base);
+        dimOverlay.setAlpha(115);
+        if (startX > area.left())
+        {
+            p.fillRect(QRect(area.left(), area.top(), startX - area.left(), area.height()), dimOverlay);
+        }
+        if (endX < area.right())
+        {
+            p.fillRect(QRect(endX, area.top(), area.right() - endX, area.height()), dimOverlay);
+        }
+
+        // Draw Start / End handles with floating timestamp pills
+        QFont pillFont = font();
+        if (pillFont.pointSize() > 9)
+        {
+            pillFont.setPointSize(pillFont.pointSize() - 1);
+        }
+        pillFont.setBold(true);
+        p.setFont(pillFont);
+        const QFontMetrics fm(pillFont);
+
+        auto drawHandle = [&](int hx, const QString &tag, std::uint64_t msVal, bool alignRight) {
+            const QColor lineCol = palette().color(QPalette::Highlight);
+            p.setPen(QPen(lineCol, 2.0));
             p.drawLine(hx, area.top(), hx, area.bottom());
 
-            QRect flag(alignRight ? hx - 16 : hx, area.top(), 16, 14);
-            p.fillRect(flag, lineCol);
+            const QString label = QStringLiteral("%1 %2").arg(tag, formatDurationSec(msVal));
+            const int pw = fm.horizontalAdvance(label) + 12;
+            const int ph = 18;
+            int bx = alignRight ? (hx - pw) : hx;
+            bx = std::clamp(bx, area.left(), std::max(area.left(), area.right() - pw));
+            const QRectF pill(bx, 4, pw, ph);
+            p.setPen(Qt::NoPen);
+            p.setBrush(lineCol);
+            p.drawRoundedRect(pill, 4.0, 4.0);
             p.setPen(palette().color(QPalette::HighlightedText));
-            p.drawText(flag, Qt::AlignCenter, tag);
+            p.drawText(pill, Qt::AlignCenter, label);
         };
 
-        drawHandle(startX, QStringLiteral("S"), false);
-        drawHandle(endX, QStringLiteral("E"), true);
+        drawHandle(startX, QStringLiteral("S"), startMs, false);
+        drawHandle(endX, QStringLiteral("E"), endMs, true);
+
+        // Draw live playhead
+        if (playheadMs && *playheadMs >= static_cast<std::uint64_t>(vs) &&
+            *playheadMs <= static_cast<std::uint64_t>(vs + span))
+        {
+            const int phX = std::clamp(msToX(*playheadMs), area.left(), area.right());
+            p.setPen(QPen(QColor(QStringLiteral("#27ae60")), 2.0));
+            p.drawLine(phX, area.top(), phX, area.bottom());
+        }
     }
 
     // ======================== TrimDialog ========================
@@ -284,11 +620,12 @@ namespace Soundux::Objects
     {
         setWindowTitle(tr("Trim / Clip Editor - %1").arg(QString::fromStdString(sound.name)));
         setModal(true);
-        setMinimumWidth(540);
+        setMinimumWidth(580);
 
         auto *layout = new QVBoxLayout(this);
 
         statusLabel = new QLabel(tr("Loading waveform..."), this);
+        statusLabel->setForegroundRole(QPalette::PlaceholderText);
         layout->addWidget(statusLabel);
 
         waveform = new WaveformWidget(this);
@@ -320,7 +657,12 @@ namespace Soundux::Objects
         previewBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("media-playback-start")),
                                      tr("Preview Selection"), this);
         previewBtn->setEnabled(false);
-        resetBtn = new QPushButton(tr("Reset Trim"), this);
+        loopBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("media-playlist-repeat")), tr("Loop"), this);
+        loopBtn->setCheckable(true);
+        loopBtn->setEnabled(false);
+        autoTrimBtn = new QPushButton(tr("Auto-Trim Silence"), this);
+        autoTrimBtn->setEnabled(false);
+        resetBtn = new QPushButton(tr("Reset"), this);
         exportBtn = new QPushButton(tr("Export Trimmed Copy..."), this);
         ffmpegAvailable = Helpers::run("ffmpeg", {"-version"});
         exportBtn->setEnabled(false);
@@ -330,9 +672,11 @@ namespace Soundux::Objects
         }
 
         actionRow->addWidget(previewBtn);
+        actionRow->addWidget(loopBtn);
+        actionRow->addWidget(autoTrimBtn);
         actionRow->addWidget(resetBtn);
-        actionRow->addWidget(exportBtn);
         actionRow->addStretch(1);
+        actionRow->addWidget(exportBtn);
         layout->addLayout(actionRow);
 
         auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, this);
@@ -344,11 +688,12 @@ namespace Soundux::Objects
         layout->addWidget(buttons);
 
         previewTimer = new QTimer(this);
-        previewTimer->setInterval(100);
+        previewTimer->setInterval(40);
         connect(previewTimer, &QTimer::timeout, this, [this] {
             if (!previewPlayingId)
             {
                 previewTimer->stop();
+                waveform->setPlayheadMs(std::nullopt);
                 return;
             }
             bool stillPlaying = false;
@@ -357,6 +702,8 @@ namespace Soundux::Objects
                 if (ps.id == *previewPlayingId)
                 {
                     stillPlaying = true;
+                    const std::uint64_t absMs = ps.readInMs.load();
+                    waveform->setPlayheadMs(std::min(absMs, waveform->rangeEndMs()));
                     break;
                 }
             }
@@ -364,7 +711,16 @@ namespace Soundux::Objects
             {
                 previewPlayingId.reset();
                 previewTimer->stop();
-                previewBtn->setText(tr("Preview Selection"));
+                waveform->setPlayheadMs(std::nullopt);
+                if (loopBtn && loopBtn->isChecked() && isVisible())
+                {
+                    startPreview();
+                }
+                else
+                {
+                    previewBtn->setText(tr("Preview Selection"));
+                    previewBtn->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-start")));
+                }
             }
         });
 
@@ -408,6 +764,43 @@ namespace Soundux::Objects
             updateSelectionLabel();
         });
 
+        connect(autoTrimBtn, &QPushButton::clicked, this, [this] {
+            const auto &p = waveform->waveformPeaks();
+            if (p.empty() || durationMs == 0)
+            {
+                return;
+            }
+            constexpr float threshold = 0.04f;
+            std::size_t first = 0;
+            while (first < p.size() && p[first] < threshold)
+            {
+                ++first;
+            }
+            std::size_t last = p.size();
+            while (last > first && p[last - 1] < threshold)
+            {
+                --last;
+            }
+            if (first >= last)
+            {
+                return;
+            }
+            const auto rawStart =
+                static_cast<std::uint64_t>((static_cast<double>(first) / static_cast<double>(p.size())) *
+                                           static_cast<double>(durationMs));
+            const auto rawEnd =
+                static_cast<std::uint64_t>((static_cast<double>(last) / static_cast<double>(p.size())) *
+                                           static_cast<double>(durationMs));
+            const std::uint64_t pad = 40;
+            const std::uint64_t sMs = (rawStart > pad) ? (rawStart - pad) : 0;
+            const std::uint64_t eMs = std::min(durationMs, rawEnd + pad);
+            if (eMs > sMs + 50)
+            {
+                waveform->setRangeMs(sMs, eMs);
+                syncFromWaveform(sMs, eMs);
+            }
+        });
+
         connect(resetBtn, &QPushButton::clicked, this, [this] {
             if (durationMs > 0)
             {
@@ -420,16 +813,18 @@ namespace Soundux::Objects
             if (previewPlayingId)
             {
                 stopPreview();
-                return;
             }
-            Sound draft = sound;
-            draft.startMs = selectedStartMs();
-            draft.endMs = selectedEndMs();
-            if (auto ps = Globals::gAudio.play(draft, std::nullopt, true))
+            else
             {
-                previewPlayingId = ps->id;
-                previewBtn->setText(tr("Stop Preview"));
-                previewTimer->start();
+                startPreview();
+            }
+        });
+
+        auto *spaceShortcut = new QShortcut(QKeySequence(Qt::Key_Space), this);
+        connect(spaceShortcut, &QShortcut::activated, this, [this] {
+            if (previewBtn && previewBtn->isEnabled())
+            {
+                previewBtn->click();
             }
         });
 
@@ -444,7 +839,8 @@ namespace Soundux::Objects
             const auto destPath =
                 makeUniqueOutputPath(srcPath.parent_path(), sound.name + "_trimmed", srcPath.extension().u8string());
 
-            QStringList args = {QStringLiteral("-y")};
+            QStringList args = {QStringLiteral("-y"), QStringLiteral("-i"), QString::fromStdString(sound.path),
+                                QStringLiteral("-vn")};
             if (startOpt && *startOpt > 0)
             {
                 args << QStringLiteral("-ss") << QString::number(static_cast<double>(*startOpt) / 1000.0, 'f', 3);
@@ -453,19 +849,34 @@ namespace Soundux::Objects
             {
                 args << QStringLiteral("-to") << QString::number(static_cast<double>(*endOpt) / 1000.0, 'f', 3);
             }
-            args << QStringLiteral("-i") << QString::fromStdString(sound.path)
-                 << QString::fromStdString(destPath.u8string());
+            args << QString::fromStdString(destPath.u8string());
 
             exportBtn->setEnabled(false);
             statusLabel->setText(tr("Exporting %1...").arg(QString::fromStdString(destPath.filename().u8string())));
+            statusLabel->show();
 
             QPointer<TrimDialog> guard(this);
             auto alive = owner ? owner->lifetimeToken() : nullptr;
             std::thread([guard, alive, args, destPath, ownerPtr = owner] {
                 QProcess proc;
                 proc.start(QStringLiteral("ffmpeg"), args);
-                const bool ok = proc.waitForStarted(5000) && proc.waitForFinished(-1) &&
-                                proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0;
+                bool ok = proc.waitForStarted(5000);
+                if (ok)
+                {
+                    proc.closeWriteChannel();
+                    ok = proc.waitForFinished(120000) && proc.exitStatus() == QProcess::NormalExit &&
+                         proc.exitCode() == 0;
+                    if (!ok && proc.state() != QProcess::NotRunning)
+                    {
+                        proc.kill();
+                        proc.waitForFinished(1000);
+                    }
+                }
+                if (!ok)
+                {
+                    std::error_code rmEc;
+                    std::filesystem::remove(destPath, rmEc);
+                }
                 if (alive && alive->load() && ownerPtr)
                 {
                     ownerPtr->invokeOnMainThread([guard, alive, ok, destPath, ownerPtr] {
@@ -499,6 +910,7 @@ namespace Soundux::Objects
                             guard->statusLabel->setText(
                                 ok ? tr("Exported: %1").arg(QString::fromStdString(destPath.filename().u8string()))
                                    : tr("Export failed"));
+                            guard->statusLabel->show();
                         }
                     });
                 }
@@ -542,6 +954,8 @@ namespace Soundux::Objects
                     guard->startSpin->setEnabled(true);
                     guard->endSpin->setEnabled(true);
                     guard->previewBtn->setEnabled(true);
+                    guard->loopBtn->setEnabled(true);
+                    guard->autoTrimBtn->setEnabled(true);
                     guard->exportBtn->setEnabled(guard->ffmpegAvailable);
                     if (saveBtnGuard)
                     {
@@ -551,7 +965,7 @@ namespace Soundux::Objects
                     guard->waveform->setWaveform(std::move(peaks), totalMs);
                     guard->waveform->setRangeMs(initStart, initEnd);
                     guard->syncFromWaveform(initStart, initEnd);
-                    guard->statusLabel->setText(tr("Drag Start (S) / End (E) markers or adjust timestamps below"));
+                    guard->statusLabel->hide();
                 });
             }
         }).detach();
@@ -560,6 +974,21 @@ namespace Soundux::Objects
     TrimDialog::~TrimDialog()
     {
         stopPreview();
+    }
+
+    void TrimDialog::startPreview()
+    {
+        Sound draft = sound;
+        draft.startMs = selectedStartMs();
+        draft.endMs = selectedEndMs();
+        if (auto ps = Globals::gAudio.play(draft, std::nullopt, true))
+        {
+            previewPlayingId = ps->id;
+            previewBtn->setText(tr("Stop Preview"));
+            previewBtn->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-stop")));
+            waveform->setPlayheadMs(waveform->rangeStartMs());
+            previewTimer->start();
+        }
     }
 
     void TrimDialog::stopPreview()
@@ -573,9 +1002,14 @@ namespace Soundux::Objects
             Globals::gAudio.stop(*previewPlayingId);
             previewPlayingId.reset();
         }
+        if (waveform)
+        {
+            waveform->setPlayheadMs(std::nullopt);
+        }
         if (previewBtn)
         {
             previewBtn->setText(tr("Preview Selection"));
+            previewBtn->setIcon(QIcon::fromTheme(QStringLiteral("media-playback-start")));
         }
     }
 
@@ -638,8 +1072,10 @@ namespace Soundux::Objects
         filterEdit = new QLineEdit(this);
         filterEdit->setPlaceholderText(tr("Filter sounds or hotkeys..."));
         filterEdit->setClearButtonEnabled(true);
-        showUnboundCheck = new QCheckBox(tr("Show sounds without hotkeys"), this);
+        conflictsOnlyCheck = new QCheckBox(tr("Conflicts only"), this);
+        showUnboundCheck = new QCheckBox(tr("Show unbound"), this);
         topRow->addWidget(filterEdit, 1);
+        topRow->addWidget(conflictsOnlyCheck);
         topRow->addWidget(showUnboundCheck);
         layout->addLayout(topRow);
 
@@ -649,6 +1085,7 @@ namespace Soundux::Objects
         tree->setRootIsDecorated(false);
         tree->setAlternatingRowColors(true);
         tree->setUniformRowHeights(true);
+        tree->setItemDelegateForColumn(2, new KeycapDelegate(tree));
         tree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
         tree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
         tree->header()->setSectionResizeMode(2, QHeaderView::ResizeToContents);
@@ -666,6 +1103,7 @@ namespace Soundux::Objects
         layout->addLayout(btnRow);
 
         connect(filterEdit, &QLineEdit::textChanged, this, &HotkeyOverviewDialog::rebuildList);
+        connect(conflictsOnlyCheck, &QCheckBox::toggled, this, &HotkeyOverviewDialog::rebuildList);
         connect(showUnboundCheck, &QCheckBox::toggled, this, &HotkeyOverviewDialog::rebuildList);
         connect(editBtn, &QPushButton::clicked, this, &HotkeyOverviewDialog::editSelected);
         connect(clearBtn, &QPushButton::clicked, this, &HotkeyOverviewDialog::clearSelected);
@@ -737,11 +1175,19 @@ namespace Soundux::Objects
 
         const QString filter = filterEdit->text().trimmed().toLower();
         const bool showUnbound = showUnboundCheck->isChecked();
+        const bool conflictsOnly = conflictsOnlyCheck && conflictsOnlyCheck->isChecked();
 
         tree->clear();
         for (const auto &e : entries)
         {
-            if (e.kind == QLatin1String("sound") && e.keys.empty() && !showUnbound)
+            const bool isWaylandPtt = (e.kind == QLatin1String("ptt") && Helpers::isWaylandSession());
+            const bool hasConflict = !isWaylandPtt && !e.seq.isEmpty() && seqCounts[e.seq] > 1;
+
+            if (conflictsOnly && !hasConflict)
+            {
+                continue;
+            }
+            if (!conflictsOnly && e.kind == QLatin1String("sound") && e.keys.empty() && !showUnbound)
             {
                 continue;
             }
@@ -752,23 +1198,21 @@ namespace Soundux::Objects
             }
 
             auto *item = new QTreeWidgetItem(tree);
+            item->setSizeHint(0, QSize(0, 28));
             item->setText(0, e.label);
             item->setText(1, e.tabName);
             item->setText(2, e.seq.isEmpty() ? tr("Not set") : e.seq);
 
-            const bool isWaylandPtt = (e.kind == QLatin1String("ptt") && Helpers::isWaylandSession());
             if (isWaylandPtt)
             {
                 item->setText(3, tr("Unavailable on Wayland"));
                 item->setForeground(3, palette().brush(QPalette::Disabled, QPalette::Text));
-                const QString note =
-                    tr("Synthetic Push-to-Talk key simulation is unavailable on Wayland (XTest is unavailable)");
+                const QString note = tr("Push-to-Talk key simulation is not supported on Wayland.");
                 item->setToolTip(0, note);
                 item->setToolTip(3, note);
             }
             else
             {
-                const bool hasConflict = !e.seq.isEmpty() && seqCounts[e.seq] > 1;
                 item->setText(3, hasConflict ? tr("Conflict") : (e.seq.isEmpty() ? QString() : tr("OK")));
                 if (hasConflict)
                 {
@@ -882,48 +1326,97 @@ namespace Soundux::Objects
     RecorderDialog::RecorderDialog(QtWindow *ownerWindow, QWidget *parent) : QDialog(parent), owner(ownerWindow)
     {
         setWindowTitle(tr("Audio Recorder"));
-        setMinimumWidth(460);
-
-        auto *layout = new QVBoxLayout(this);
-        auto *form = new QFormLayout();
-
-        auto *sourceRow = new QHBoxLayout();
-        sourceRow->setContentsMargins(0, 0, 0, 0);
-        sourceRow->setSpacing(4);
-        sourceCombo = new QComboBox(this);
-        sourceCombo->setMaxVisibleItems(15);
-        if (auto *popupView = sourceCombo->view())
-        {
-            popupView->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-        }
-        refreshSourcesBtn = new QToolButton(this);
-        refreshSourcesBtn->setIcon(QIcon::fromTheme(QStringLiteral("view-refresh")));
-        refreshSourcesBtn->setAutoRaise(true);
-        refreshSourcesBtn->setToolTip(tr("Refresh audio sources and running apps"));
-        connect(refreshSourcesBtn, &QToolButton::clicked, this, &RecorderDialog::populateSources);
-        populateSources();
-        sourceRow->addWidget(sourceCombo, 1);
-        sourceRow->addWidget(refreshSourcesBtn);
-        form->addRow(tr("Input Source:"), sourceRow);
+        setMinimumWidth(480);
 
         ffmpegAvailable = Helpers::run("ffmpeg", {"-version"});
 
-        formatCombo = new QComboBox(this);
+        auto *layout = new QVBoxLayout(this);
+        layout->setSpacing(10);
+        layout->setSizeConstraint(QLayout::SetMinimumSize);
+
+        // ---- Capture Source ----
+        auto *sourceGroup = new QGroupBox(tr("Capture Source"), this);
+        auto *sourceLayout = new QVBoxLayout(sourceGroup);
+        sourceLayout->setSpacing(8);
+
+        auto *modeRow = new QHBoxLayout();
+        modeRow->setSpacing(6);
+        sourceModeGroup = new QButtonGroup(this);
+        sourceModeGroup->setExclusive(true);
+
+        auto makeSrcBtn = [&](int id, const QString &iconName, const QString &label) {
+            auto *btn = new QPushButton(QIcon::fromTheme(iconName), label, sourceGroup);
+            btn->setCheckable(true);
+            sourceModeGroup->addButton(btn, id);
+            modeRow->addWidget(btn, 1);
+            return btn;
+        };
+
+        desktopSrcBtn = makeSrcBtn(0, QStringLiteral("audio-speakers"), tr("Desktop Audio"));
+        micSrcBtn = makeSrcBtn(1, QStringLiteral("audio-input-microphone"), tr("Microphone"));
+        appSrcBtn = makeSrcBtn(2, QStringLiteral("applications-multimedia"), tr("Specific App"));
+        desktopSrcBtn->setChecked(true);
+        sourceLayout->addLayout(modeRow);
+
+        sourceDetailLabel = new QLabel(sourceGroup);
+        sourceDetailLabel->setForegroundRole(QPalette::PlaceholderText);
+        sourceDetailLabel->setWordWrap(true);
+        sourceLayout->addWidget(sourceDetailLabel);
+
+        appPickerContainer = new QWidget(sourceGroup);
+        auto *appPickerLayout = new QVBoxLayout(appPickerContainer);
+        appPickerLayout->setContentsMargins(0, 0, 0, 0);
+        appPickerLayout->setSpacing(4);
+
+        auto *appHeaderRow = new QHBoxLayout();
+        appHeaderRow->setContentsMargins(0, 0, 0, 0);
+        auto *appHint = new QLabel(tr("Running playback applications:"), appPickerContainer);
+        appHint->setForegroundRole(QPalette::PlaceholderText);
+        refreshSourcesBtn = new QToolButton(appPickerContainer);
+        refreshSourcesBtn->setIcon(QIcon::fromTheme(QStringLiteral("view-refresh")));
+        refreshSourcesBtn->setAutoRaise(true);
+        refreshSourcesBtn->setToolTip(tr("Refresh audio sources and running apps"));
+        appHeaderRow->addWidget(appHint, 1);
+        appHeaderRow->addWidget(refreshSourcesBtn);
+        appPickerLayout->addLayout(appHeaderRow);
+
+        appList = new QListWidget(appPickerContainer);
+        appList->setIconSize(QSize(20, 20));
+        appList->setAlternatingRowColors(true);
+        appList->setMaximumHeight(112);
+        appPickerLayout->addWidget(appList);
+        sourceLayout->addWidget(appPickerContainer);
+
+        layout->addWidget(sourceGroup);
+
+        // ---- Output ----
+        auto *outputGroup = new QGroupBox(tr("Output"), this);
+        outputGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        auto *form = new QFormLayout(outputGroup);
+        form->setVerticalSpacing(8);
+
+        targetTabCombo = new QComboBox(outputGroup);
+        targetTabCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        form->addRow(tr("Target Tab:"), targetTabCombo);
+
+        formatCombo = new QComboBox(outputGroup);
         formatCombo->addItem(tr("OGG Vorbis (.ogg)"), QStringLiteral(".ogg"));
         formatCombo->addItem(tr("WAV (.wav)"), QStringLiteral(".wav"));
         formatCombo->addItem(tr("MP3 (.mp3)"), QStringLiteral(".mp3"));
         formatCombo->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         form->addRow(tr("Format:"), formatCombo);
 
-        nameEdit = new QLineEdit(this);
-        nameEdit->setText(QStringLiteral("Recording %1").arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH-mm-ss"))));
+        nameEdit = new QLineEdit(outputGroup);
+        nameEdit->setText(QStringLiteral("Recording %1")
+                              .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH-mm-ss"))));
         form->addRow(tr("File Name:"), nameEdit);
 
-        targetTabLabel = new QLabel(this);
-        form->addRow(tr("Target Tab:"), targetTabLabel);
+        autoTrimCheck = new QCheckBox(tr("Open in Trim Editor after stopping"), outputGroup);
+        form->addRow(QString(), autoTrimCheck);
 
-        layout->addLayout(form);
+        layout->addWidget(outputGroup);
 
+        // ---- Timer & Status ----
         auto *timerRow = new QHBoxLayout();
         timerLabel = new QLabel(QStringLiteral("00:00"), this);
         QFont tf = timerLabel->font();
@@ -931,25 +1424,51 @@ namespace Soundux::Objects
         tf.setPointSize(tf.pointSize() + 4);
         timerLabel->setFont(tf);
         statusLabel = new QLabel(this);
+        statusLabel->setForegroundRole(QPalette::PlaceholderText);
         timerRow->addWidget(timerLabel);
         timerRow->addSpacing(12);
         timerRow->addWidget(statusLabel, 1);
         layout->addLayout(timerRow);
 
+        // ---- Post-Recording Action Strip ----
+        postRecordFrame = new QFrame(this);
+        postRecordFrame->setFrameShape(QFrame::StyledPanel);
+        postRecordFrame->setVisible(false);
+        auto *postRow = new QHBoxLayout(postRecordFrame);
+        postRow->setContentsMargins(10, 8, 10, 8);
+        postRow->setSpacing(6);
+
+        postRecordLabel = new QLabel(postRecordFrame);
+        postRecordLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        playLastBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("media-playback-start")), tr("Play"),
+                                      postRecordFrame);
+        trimLastBtn = new QPushButton(tr("Trim..."), postRecordFrame);
+        deleteLastBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("edit-delete")), tr("Delete && Retake"),
+                                        postRecordFrame);
+        postRow->addWidget(postRecordLabel, 1);
+        postRow->addWidget(playLastBtn);
+        postRow->addWidget(trimLastBtn);
+        postRow->addWidget(deleteLastBtn);
+        layout->addWidget(postRecordFrame);
+
+        // ---- Bottom Controls ----
         auto *btnRow = new QHBoxLayout();
         recordBtn = new QPushButton(QIcon::fromTheme(QStringLiteral("media-record")), tr("Start Recording"), this);
-        trimBtn = new QPushButton(tr("Trim Recording..."), this);
-        trimBtn->setEnabled(false);
         auto *closeBtn = new QPushButton(tr("Close"), this);
 
         btnRow->addWidget(recordBtn);
-        btnRow->addWidget(trimBtn);
         btnRow->addStretch(1);
         btnRow->addWidget(closeBtn);
         layout->addLayout(btnRow);
 
         process = new QProcess(this);
         process->setProcessChannelMode(QProcess::MergedChannels);
+        connect(process, &QProcess::readyReadStandardOutput, this, [this] {
+            if (process)
+            {
+                (void)process->readAllStandardOutput();
+            }
+        });
 
         elapsedTimer = new QTimer(this);
         elapsedTimer->setInterval(1000);
@@ -960,6 +1479,20 @@ namespace Soundux::Objects
             const QString timeStr =
                 QStringLiteral("%1:%2").arg(mins, 2, 10, QLatin1Char('0')).arg(secs, 2, 10, QLatin1Char('0'));
             timerLabel->setText(recording ? (QStringLiteral("● ") + timeStr) : timeStr);
+        });
+
+        connect(sourceModeGroup, &QButtonGroup::idClicked, this, [this](int) {
+            updateSourceModeUi();
+            updateControls();
+        });
+        connect(refreshSourcesBtn, &QToolButton::clicked, this, [this] {
+            populateSources();
+            updateSourceModeUi();
+            updateControls();
+        });
+        connect(appList, &QListWidget::currentRowChanged, this, [this](int) { updateControls(); });
+        connect(targetTabCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) {
+            updateControls();
         });
 
         connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
@@ -975,26 +1508,49 @@ namespace Soundux::Objects
                         return;
                     }
 
-                    if (status == QProcess::NormalExit && (exitCode == 0 || exitCode == 255))
+                    std::error_code sizeEc;
+                    const bool fileValid = !lastRecordedPath.empty() &&
+                                           std::filesystem::exists(lastRecordedPath, sizeEc) && !sizeEc &&
+                                           std::filesystem::file_size(lastRecordedPath, sizeEc) > 0 && !sizeEc;
+                    if (status == QProcess::NormalExit && (exitCode == 0 || exitCode == 255) && fileValid)
                     {
                         for (const auto &t : Globals::gData.getTabs())
                         {
                             std::error_code ec;
                             if (t.path == targetTabPath || std::filesystem::equivalent(t.path, targetTabPath, ec))
                             {
+                                targetTabId = t.id;
                                 owner->refreshTabById(t.id);
                                 break;
                             }
                         }
-                        trimBtn->setEnabled(!lastRecordedPath.empty());
-                        statusLabel->setText(tr("Saved recording to tab"));
+                        const auto savedName =
+                            QString::fromStdString(std::filesystem::path(lastRecordedPath).filename().u8string());
+                        const QString fullSaved = tr("Saved: %1").arg(savedName);
+                        postRecordLabel->setToolTip(fullSaved);
+                        postRecordLabel->setText(
+                            postRecordLabel->fontMetrics().elidedText(fullSaved, Qt::ElideMiddle, 210));
+                        postRecordFrame->setVisible(!lastRecordedPath.empty());
+                        adjustSize();
+                        statusLabel->setText(tr("Recording saved"));
                         nameEdit->setText(QStringLiteral("Recording %1")
-                                              .arg(QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH-mm-ss"))));
+                                              .arg(QDateTime::currentDateTime().toString(
+                                                  QStringLiteral("yyyy-MM-dd HH-mm-ss"))));
+                        if (autoTrimCheck && autoTrimCheck->isChecked() && !lastRecordedPath.empty() && isVisible())
+                        {
+                            openLastRecordingInTrim();
+                        }
                     }
                     else
                     {
+                        if (!lastRecordedPath.empty())
+                        {
+                            std::error_code rmEc;
+                            std::filesystem::remove(lastRecordedPath, rmEc);
+                        }
                         lastRecordedPath.clear();
-                        trimBtn->setEnabled(false);
+                        postRecordFrame->setVisible(false);
+                        adjustSize();
                         statusLabel->setText(tr("Recording failed"));
                     }
                 });
@@ -1010,31 +1566,47 @@ namespace Soundux::Objects
             }
         });
 
-        connect(trimBtn, &QPushButton::clicked, this, [this] {
-            if (lastRecordedPath.empty() || !owner)
+        connect(playLastBtn, &QPushButton::clicked, this, [this] {
+            if (lastRecordedPath.empty())
             {
                 return;
             }
-            for (const auto &t : Globals::gData.getTabs())
+            Sound preview;
+            preview.path = lastRecordedPath;
+            preview.name = std::filesystem::path(lastRecordedPath).stem().u8string();
+            Globals::gAudio.play(preview, std::nullopt, true);
+        });
+
+        connect(trimLastBtn, &QPushButton::clicked, this, [this] { openLastRecordingInTrim(); });
+
+        connect(deleteLastBtn, &QPushButton::clicked, this, [this] {
+            if (lastRecordedPath.empty())
             {
-                std::error_code ec;
-                if (t.path == targetTabPath || std::filesystem::equivalent(t.path, targetTabPath, ec))
-                {
-                    for (const auto &s : t.sounds)
-                    {
-                        if (s.path == lastRecordedPath)
-                        {
-                            owner->openTrimDialog(s);
-                            return;
-                        }
-                    }
-                    break;
-                }
+                return;
             }
+            std::error_code ec;
+            std::filesystem::remove(lastRecordedPath, ec);
+            lastRecordedPath.clear();
+            postRecordFrame->setVisible(false);
+            adjustSize();
+            if (owner)
+            {
+                owner->refreshTabById(targetTabId);
+            }
+            statusLabel->setText(tr("Deleted previous recording"));
         });
 
         connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
+        connect(this, &QDialog::rejected, this, [this] {
+            if (recording)
+            {
+                stopRecording();
+            }
+        });
 
+        populateSources();
+        populateTargetTabs();
+        updateSourceModeUi();
         updateControls();
     }
 
@@ -1063,39 +1635,114 @@ namespace Soundux::Objects
 #endif
     }
 
+    void RecorderDialog::openLastRecordingInTrim()
+    {
+        if (lastRecordedPath.empty() || !owner)
+        {
+            return;
+        }
+        for (const auto &t : Globals::gData.getTabs())
+        {
+            std::error_code ec;
+            if (t.path == targetTabPath || std::filesystem::equivalent(t.path, targetTabPath, ec))
+            {
+                for (const auto &s : t.sounds)
+                {
+                    if (s.path == lastRecordedPath)
+                    {
+                        owner->openTrimDialog(s);
+                        return;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    void RecorderDialog::populateTargetTabs()
+    {
+        const QVariant prevTab = targetTabCombo->currentData();
+        const bool oldBlocked = targetTabCombo->blockSignals(true);
+        targetTabCombo->clear();
+
+        const auto tabs = Globals::gData.getTabs();
+        for (const auto &t : tabs)
+        {
+            targetTabCombo->addItem(QString::fromStdString(t.name), static_cast<unsigned int>(t.id));
+        }
+
+        int idx = -1;
+        if (prevTab.isValid())
+        {
+            idx = targetTabCombo->findData(prevTab);
+        }
+        if (idx < 0)
+        {
+            idx = targetTabCombo->findData(static_cast<unsigned int>(Globals::gSettings.selectedTab));
+        }
+        if (idx < 0 && targetTabCombo->count() > 0)
+        {
+            idx = 0;
+        }
+        if (idx >= 0)
+        {
+            targetTabCombo->setCurrentIndex(idx);
+        }
+        targetTabCombo->blockSignals(oldBlocked);
+    }
+
     void RecorderDialog::populateSources()
     {
-        const QString prevData = sourceCombo->currentData().toString();
-        const bool oldBlocked = sourceCombo->blockSignals(true);
-        sourceCombo->clear();
-
-        auto [defaultSink, sinkOk] = Helpers::getResultCompact("pactl", {"get-default-sink"});
+        auto [defaultSink, sinkOk] = Helpers::getResultCompact("pactl", {"get-default-sink"}, 5000);
         defaultSink = trimWhitespace(defaultSink);
-        if (sinkOk && !defaultSink.empty())
+        if (sinkOk && !defaultSink.empty() && defaultSink != "@DEFAULT_SINK@")
         {
-            sourceCombo->addItem(QIcon::fromTheme(QStringLiteral("audio-speakers")),
-                                 tr("Desktop Audio (Default Output Monitor)"),
-                                 QStringLiteral("pulse:") + QString::fromStdString(defaultSink + ".monitor"));
+            defaultSinkMonitorSpec = QStringLiteral("pulse:") + QString::fromStdString(defaultSink + ".monitor");
+            defaultSinkDesc = resolvePactlDescription("sinks", defaultSink);
+        }
+        else
+        {
+            defaultSinkMonitorSpec = QStringLiteral("pulse:@DEFAULT_MONITOR@");
+            defaultSinkDesc = tr("System default output");
         }
 
-        auto [defaultSrc, srcOk] = Helpers::getResultCompact("pactl", {"get-default-source"});
+        auto [defaultSrc, srcOk] = Helpers::getResultCompact("pactl", {"get-default-source"}, 5000);
         defaultSrc = trimWhitespace(defaultSrc);
-        if (srcOk && !defaultSrc.empty())
+        if (srcOk && !defaultSrc.empty() && defaultSrc != "@DEFAULT_SOURCE@")
         {
-            sourceCombo->addItem(QIcon::fromTheme(QStringLiteral("audio-input-microphone")),
-                                 tr("Microphone (Default Input)"),
-                                 QStringLiteral("pulse:") + QString::fromStdString(defaultSrc));
+            defaultSourceSpec = QStringLiteral("pulse:") + QString::fromStdString(defaultSrc);
+            defaultSourceDesc = resolvePactlDescription("sources", defaultSrc);
+        }
+        else
+        {
+            defaultSourceSpec = QStringLiteral("pulse:@DEFAULT_SOURCE@");
+            defaultSourceDesc = tr("System default input");
         }
 
-        sourceCombo->addItem(QIcon::fromTheme(QStringLiteral("audio-input-microphone")),
-                             tr("System Default Capture"), QStringLiteral("pulse:default"));
+        const bool supportsApp =
+#if defined(__linux__)
+            owner && Globals::gAudioBackend && Globals::gAudioBackend->supportsAppCapture();
+#else
+            false;
+#endif
+        appSrcBtn->setEnabled(supportsApp);
+        if (!supportsApp && appSrcBtn->isChecked())
+        {
+            desktopSrcBtn->setChecked(true);
+        }
+
+        QString prevApp;
+        if (auto *cur = appList->currentItem())
+        {
+            prevApp = cur->data(Qt::UserRole).toString();
+        }
+        appList->clear();
 
 #if defined(__linux__)
-        if (owner && Globals::gAudioBackend && Globals::gAudioBackend->supportsAppCapture())
+        if (supportsApp)
         {
             const auto apps = owner->fetchPlaybackApps();
             std::set<std::string> seenApps;
-            bool addedSeparator = false;
             for (const auto &app : apps)
             {
                 if (!app || app->application.empty())
@@ -1110,33 +1757,44 @@ namespace Soundux::Objects
                 {
                     continue;
                 }
-                if (!addedSeparator)
-                {
-                    sourceCombo->insertSeparator(sourceCombo->count());
-                    addedSeparator = true;
-                }
                 QIcon icon = resolveAppIcon(app->appIcon);
                 if (icon.isNull())
                 {
                     icon = QIcon::fromTheme(QStringLiteral("audio-x-generic"));
                 }
-                const QString label = tr("App: %1").arg(QString::fromStdString(app->name));
-                const QString spec = QStringLiteral("app:") + QString::fromStdString(app->application);
-                sourceCombo->addItem(icon, label, spec);
+                auto *item = new QListWidgetItem(icon, QString::fromStdString(app->name), appList);
+                item->setData(Qt::UserRole, QString::fromStdString(app->application));
+                if (item->data(Qt::UserRole).toString() == prevApp)
+                {
+                    appList->setCurrentItem(item);
+                }
+            }
+            if (!appList->currentItem() && appList->count() > 0)
+            {
+                appList->setCurrentRow(0);
             }
         }
 #endif
+    }
 
-        int restoreIdx = prevData.isEmpty() ? -1 : sourceCombo->findData(prevData);
-        if (restoreIdx < 0 && sourceCombo->count() > 0)
+    void RecorderDialog::updateSourceModeUi()
+    {
+        const int mode = sourceModeGroup ? sourceModeGroup->checkedId() : 0;
+        const bool isAppMode = (mode == 2);
+        appPickerContainer->setVisible(isAppMode);
+        sourceDetailLabel->setVisible(!isAppMode);
+        if (mode == 0)
         {
-            restoreIdx = 0;
+            sourceDetailLabel->setText(tr("Monitors default output (%1)").arg(defaultSinkDesc));
         }
-        if (restoreIdx >= 0)
+        else if (mode == 1)
         {
-            sourceCombo->setCurrentIndex(restoreIdx);
+            sourceDetailLabel->setText(tr("Captures default microphone (%1)").arg(defaultSourceDesc));
         }
-        sourceCombo->blockSignals(oldBlocked);
+        if (isVisible())
+        {
+            adjustSize();
+        }
     }
 
     void RecorderDialog::refresh()
@@ -1144,6 +1802,8 @@ namespace Soundux::Objects
         if (!recording)
         {
             populateSources();
+            populateTargetTabs();
+            updateSourceModeUi();
         }
         updateControls();
     }
@@ -1171,26 +1831,32 @@ namespace Soundux::Objects
     void RecorderDialog::updateControls()
     {
         const bool ffmpegOk = ffmpegAvailable;
-        const auto tab = Globals::gData.getTabs().empty() ? std::optional<Tab>{}
-                                                          : Globals::gData.getTab(Globals::gSettings.selectedTab);
-        const bool hasTab = tab.has_value() && !Globals::gData.isOnFavorites;
-        if (hasTab)
-        {
-            targetTabLabel->setText(QString::fromStdString(tab->name));
-        }
-        else
-        {
-            targetTabLabel->setText(tr("Select a folder tab first"));
-        }
+        const bool hasTab = targetTabCombo && targetTabCombo->count() > 0 && targetTabCombo->currentData().isValid();
+        const int mode = sourceModeGroup ? sourceModeGroup->checkedId() : 0;
+        const bool sourceReady = (mode != 2) || (appList && appList->currentItem() != nullptr);
 
-        sourceCombo->setEnabled(!recording && ffmpegOk);
+        desktopSrcBtn->setEnabled(!recording && ffmpegOk);
+        micSrcBtn->setEnabled(!recording && ffmpegOk);
+        const bool supportsApp =
+#if defined(__linux__)
+            owner && Globals::gAudioBackend && Globals::gAudioBackend->supportsAppCapture();
+#else
+            false;
+#endif
+        appSrcBtn->setEnabled(!recording && ffmpegOk && supportsApp);
+        if (appList)
+        {
+            appList->setEnabled(!recording && ffmpegOk);
+        }
         if (refreshSourcesBtn)
         {
             refreshSourcesBtn->setEnabled(!recording && ffmpegOk);
         }
+        targetTabCombo->setEnabled(!recording && ffmpegOk && hasTab);
         formatCombo->setEnabled(!recording && ffmpegOk);
         nameEdit->setEnabled(!recording && ffmpegOk);
-        recordBtn->setEnabled(ffmpegOk && (recording || hasTab));
+        autoTrimCheck->setEnabled(!recording && ffmpegOk);
+        recordBtn->setEnabled(ffmpegOk && (recording || (hasTab && sourceReady)));
         recordBtn->setText(recording ? tr("Stop Recording") : tr("Start Recording"));
         recordBtn->setIcon(QIcon::fromTheme(
             recording ? QStringLiteral("media-playback-stop") : QStringLiteral("media-record")));
@@ -1199,34 +1865,54 @@ namespace Soundux::Objects
         {
             statusLabel->setText(tr("ffmpeg is required for recording"));
         }
+        else if (!hasTab)
+        {
+            statusLabel->setText(tr("Add a folder tab first"));
+        }
+        else if (mode == 2 && !sourceReady && !recording)
+        {
+            statusLabel->setText(tr("No playback app currently playing audio"));
+        }
+        else if (!recording && statusLabel->text() == tr("No playback app currently playing audio"))
+        {
+            statusLabel->clear();
+        }
     }
 
     void RecorderDialog::startRecording()
     {
-        auto tab = Globals::gData.getTab(Globals::gSettings.selectedTab);
-        if (!tab || Globals::gData.isOnFavorites)
+        if (!targetTabCombo || !targetTabCombo->currentData().isValid())
         {
             statusLabel->setText(tr("Select a folder tab first"));
             return;
         }
-
-        const QString sourceSpec = sourceCombo->currentData().toString();
-        if (sourceSpec.isEmpty())
+        const auto selectedId = targetTabCombo->currentData().toUInt();
+        auto tab = Globals::gData.getTab(selectedId);
+        if (!tab)
         {
-            statusLabel->setText(tr("No input source selected"));
+            statusLabel->setText(tr("Selected folder tab no longer exists"));
+            populateTargetTabs();
             return;
         }
 
+        const int mode = sourceModeGroup ? sourceModeGroup->checkedId() : 0;
         QString pulseInput;
-        if (sourceSpec.startsWith(QStringLiteral("app:")))
+        if (mode == 2)
         {
 #if defined(__linux__)
-            const std::string appId = sourceSpec.mid(4).toStdString();
+            auto *cur = appList ? appList->currentItem() : nullptr;
+            if (!cur)
+            {
+                statusLabel->setText(tr("Select a running playback app"));
+                return;
+            }
+            const std::string appId = cur->data(Qt::UserRole).toString().toStdString();
             auto app = Globals::gAudioBackend ? Globals::gAudioBackend->getPlaybackApp(appId) : nullptr;
             if (!app)
             {
                 statusLabel->setText(tr("Selected app is no longer playing audio"));
                 populateSources();
+                updateControls();
                 return;
             }
             auto monitor = Globals::gAudioBackend->startAppCapture(app);
@@ -1242,13 +1928,10 @@ namespace Soundux::Objects
             return;
 #endif
         }
-        else if (sourceSpec.startsWith(QStringLiteral("pulse:")))
-        {
-            pulseInput = sourceSpec.mid(6);
-        }
         else
         {
-            pulseInput = sourceSpec;
+            const QString spec = (mode == 1) ? defaultSourceSpec : defaultSinkMonitorSpec;
+            pulseInput = spec.startsWith(QStringLiteral("pulse:")) ? spec.mid(6) : spec;
         }
 
         std::string baseName = trimWhitespace(nameEdit->text().toStdString());
@@ -1287,9 +1970,10 @@ namespace Soundux::Objects
         }
         args << QString::fromStdString(outPath.u8string());
 
+        targetTabId = tab->id;
         targetTabPath = tab->path;
         lastRecordedPath = outPath.u8string();
-        trimBtn->setEnabled(false);
+        postRecordFrame->setVisible(false);
 
         QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
         env.insert(
@@ -1325,15 +2009,38 @@ namespace Soundux::Objects
 
         recording = false;
         elapsedTimer->stop();
+        statusLabel->setText(tr("Stopping..."));
         process->write("q\n");
         process->closeWriteChannel();
-        if (!process->waitForFinished(2500))
+
+        if (isVisible())
+        {
+            // Non-blocking escalation so a silent PipeWire source never freezes the UI thread.
+            QPointer<RecorderDialog> guard(this);
+            QTimer::singleShot(800, this, [guard] {
+                if (guard && guard->process && guard->process->state() != QProcess::NotRunning)
+                {
+                    guard->process->terminate();
+                    QTimer::singleShot(1500, guard.data(), [guard] {
+                        if (guard && guard->process && guard->process->state() != QProcess::NotRunning)
+                        {
+                            guard->process->kill();
+                        }
+                    });
+                }
+            });
+            updateControls();
+            updateTimerStyle();
+            return;
+        }
+
+        if (!process->waitForFinished(1500))
         {
             process->terminate();
-            if (!process->waitForFinished(1500))
+            if (!process->waitForFinished(1000))
             {
                 process->kill();
-                process->waitForFinished(1500);
+                process->waitForFinished(1000);
             }
         }
         cleanupAppCapture();
@@ -1344,6 +2051,7 @@ namespace Soundux::Objects
     {
         if (recording)
         {
+            hide();
             stopRecording();
         }
         QDialog::closeEvent(event);

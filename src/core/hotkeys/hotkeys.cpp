@@ -116,27 +116,42 @@ namespace Soundux
         {
             if (Globals::gGui)
             {
-                Globals::gGui->stopSounds();
+                Globals::gGui->invokeOnMainThread([] {
+                    if (Globals::gGui)
+                    {
+                        Globals::gGui->stopSounds();
+                    }
+                });
             }
         }
         void Hotkeys::triggerRandomHotkey()
         {
             if (Globals::gGui)
             {
-                if (auto pSound = Globals::gGui->playRandomSound())
-                {
-                    Globals::gGui->onSoundPlayed(*pSound);
-                }
+                Globals::gGui->invokeOnMainThread([] {
+                    if (Globals::gGui)
+                    {
+                        if (auto pSound = Globals::gGui->playRandomSound())
+                        {
+                            Globals::gGui->onSoundPlayed(*pSound);
+                        }
+                    }
+                });
             }
         }
         void Hotkeys::triggerSoundHotkey(std::uint32_t soundId)
         {
             if (Globals::gGui)
             {
-                if (auto pSound = Globals::gGui->playSound(soundId))
-                {
-                    Globals::gGui->onSoundPlayed(*pSound);
-                }
+                Globals::gGui->invokeOnMainThread([soundId] {
+                    if (Globals::gGui)
+                    {
+                        if (auto pSound = Globals::gGui->playSound(soundId))
+                        {
+                            Globals::gGui->onSoundPlayed(*pSound);
+                        }
+                    }
+                });
             }
         }
         void Hotkeys::onKeyDown(int key)
@@ -172,16 +187,13 @@ namespace Soundux
             const auto stopKeys = Globals::gSettings.stopHotkey;
             if (!stopKeys.empty() && (pressedSnapshot == stopKeys || isCloseMatch(pressedSnapshot, stopKeys)))
             {
-                Globals::gGui->stopSounds();
+                triggerStopHotkey();
                 return;
             }
             const auto randomKeys = Globals::gSettings.randomHotkey;
             if (!randomKeys.empty() && (pressedSnapshot == randomKeys || isCloseMatch(pressedSnapshot, randomKeys)))
             {
-                if (auto pSound = Globals::gGui->playRandomSound())
-                {
-                    Globals::gGui->onSoundPlayed(*pSound);
-                }
+                triggerRandomHotkey();
                 return;
             }
 
@@ -211,11 +223,7 @@ namespace Soundux
 
             if (bestMatch)
             {
-                auto pSound = Globals::gGui->playSound(bestMatch->id);
-                if (pSound)
-                {
-                    Globals::gGui->onSoundPlayed(*pSound);
-                }
+                triggerSoundHotkey(bestMatch->id);
             }
         }
         std::string Hotkeys::getKeySequence(const std::vector<int> &keys)

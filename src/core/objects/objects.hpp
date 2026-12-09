@@ -27,6 +27,7 @@ namespace Soundux
             std::optional<std::uint64_t> startMs;
             std::optional<std::uint64_t> endMs;
             std::optional<float> loudnessDb;
+            std::optional<std::uint64_t> durationMs;
         };
 
         struct Tab

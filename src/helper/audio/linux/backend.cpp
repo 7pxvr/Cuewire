@@ -9,7 +9,7 @@
 
 namespace Soundux::Objects
 {
-    std::shared_ptr<AudioBackend> AudioBackend::createInstance(Enums::BackendType backend)
+    std::shared_ptr<AudioBackend> AudioBackend::createInstance(Enums::BackendType backend, bool allowFallback)
     {
         auto tryPulseAudio = []() -> std::pair<std::shared_ptr<PulseAudio>, bool> {
             auto pulseInstance = std::shared_ptr<PulseAudio>(new PulseAudio()); // NOLINT
@@ -48,7 +48,7 @@ namespace Soundux::Objects
                 return pulseInstance;
             }
 
-            if (pulseInstance && pulseInstance->isRunningPipeWire())
+            if (allowFallback && pulseInstance && pulseInstance->isRunningPipeWire())
             {
                 pulseInstance->destroy();
                 if (auto pipeWireInstance = tryPipeWire())
@@ -69,20 +69,26 @@ namespace Soundux::Objects
                 return pipeWireInstance;
             }
 
-            auto [pulseInstance, ready] = tryPulseAudio();
-            if (ready)
+            if (allowFallback)
             {
-                Globals::gSettings.audioBackend = Enums::BackendType::PulseAudio;
-                return pulseInstance;
-            }
-            if (pulseInstance)
-            {
-                pulseInstance->destroy();
+                auto [pulseInstance, ready] = tryPulseAudio();
+                if (ready)
+                {
+                    Globals::gSettings.audioBackend = Enums::BackendType::PulseAudio;
+                    return pulseInstance;
+                }
+                if (pulseInstance)
+                {
+                    pulseInstance->destroy();
+                }
             }
         }
 
         Fancy::fancy.logTime().failure() << "Failed to create AudioBackend instance" << std::endl;
-        Globals::gSettings.audioBackend = Enums::BackendType::None;
+        if (allowFallback)
+        {
+            Globals::gSettings.audioBackend = Enums::BackendType::None;
+        }
         return nullptr;
     }
 } // namespace Soundux::Objects

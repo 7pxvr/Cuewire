@@ -5,6 +5,7 @@
 #include <helper/audio/linux/backend.hpp>
 #endif
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <queue>
 #include <set>
@@ -84,6 +85,8 @@ namespace Soundux
             virtual std::optional<Tab> refreshTab(const std::uint32_t &);
             virtual std::vector<Tab> changeTabOrder(const std::vector<int> &);
             virtual std::optional<Tab> setSortMode(const std::uint32_t &, Enums::SortMode);
+            virtual std::optional<Tab> reorderTabSounds(const std::uint32_t &tabId,
+                                                        const std::vector<std::uint32_t> &orderedIds);
 
           protected:
             virtual bool toggleSoundPlayback();
@@ -116,6 +119,13 @@ namespace Soundux
             virtual void onAdminRequired() = 0;
             virtual void onSettingsChanged() = 0;
             virtual void onSwitchOnConnectDetected(bool) = 0;
+            virtual void invokeOnMainThread(std::function<void()> fn)
+            {
+                if (fn)
+                {
+                    fn();
+                }
+            }
             virtual void onSoundPlayed(const PlayingSound &);
             virtual void onError(const Enums::ErrorCode &) = 0;
             virtual void onSoundFinished(const PlayingSound &);

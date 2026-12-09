@@ -166,6 +166,7 @@ namespace Soundux::Objects
         std::string audioAppSignature;
 
         std::atomic<bool> shuttingDown = false;
+        std::atomic<bool> durationProbeRunning = false;
         bool userDeselectedAllOutputs = false;
         int fakeArgc = 1;
         char fakeArg0[16] = "soundux";
@@ -184,6 +185,8 @@ namespace Soundux::Objects
 
         void rebuildTabs();
         void rebuildSounds();
+        void probeMissingDurationsAsync();
+        void updateSoundDurationInViews(std::uint32_t soundId, std::uint64_t durationMs);
         void syncTabFolderWatcher();
         void syncControlsFromSettings();
         void handleAddTabResult(const std::vector<Tab> &addedTabs);
@@ -208,7 +211,7 @@ namespace Soundux::Objects
         {
             return aliveToken;
         }
-        void invokeOnMainThread(std::function<void()> fn);
+        void invokeOnMainThread(std::function<void()> fn) override;
         void showStatusMessage(const QString &message, bool isError);
         void applySettingsFromUi(const Settings &next);
         void refreshTabById(std::uint32_t tabId);

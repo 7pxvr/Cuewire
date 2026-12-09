@@ -16,9 +16,9 @@ namespace Soundux
     {
         struct AudioDevice
         {
-            ma_device_info raw;
+            ma_device_info raw{};
             std::string name;
-            bool isDefault;
+            bool isDefault = false;
         };
         struct PlayingSound
         {
@@ -46,6 +46,8 @@ namespace Soundux
             Sound sound;
             std::uint32_t id = 0;
             bool isPreview = false;
+            bool isRemote = false;
+            std::atomic<bool> finishQueued{false};
             std::atomic<std::uint64_t> buffer{0};
 
             PlayingSound() = default;
@@ -56,6 +58,10 @@ namespace Soundux
         {
             std::mutex setupMutex;
             sxl::var_guard<std::map<std::uint32_t, std::shared_ptr<PlayingSound>>, std::recursive_mutex> playingSounds;
+#if defined(__linux__)
+            std::optional<AudioDevice> nullSink;
+#endif
+            AudioDevice defaultPlayback;
 
             void onFinished(PlayingSound);
             void onSoundSeeked(PlayingSound *, std::uint64_t);
@@ -86,15 +92,16 @@ namespace Soundux
             bool stop(const std::uint32_t &);
 
             static float computeEffectiveVolume(const Objects::Sound &sound, bool isRemote);
+            static std::optional<std::uint64_t> getDurationMs(const std::string &path);
             static std::optional<float> analyzeLoudnessDb(const std::string &path);
             static std::vector<float> extractWaveformPeaks(const std::string &path, std::size_t bucketCount,
                                                            std::uint64_t *outDurationMs = nullptr);
             static std::optional<float> measureMicLoudnessDb(int durationMs = 3000);
 
 #if defined(__linux__)
-            std::optional<AudioDevice> nullSink;
+            std::optional<AudioDevice> getNullSink();
+            std::optional<AudioDevice> ensureNullSink();
 #endif
-            AudioDevice defaultPlayback;
         };
     } // namespace Objects
 } // namespace Soundux

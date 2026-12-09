@@ -35,9 +35,9 @@ namespace Soundux
 
         struct Port
         {
-            std::uint32_t id;
+            std::uint32_t id = 0;
             std::string portAlias;
-            spa_direction direction;
+            spa_direction direction = static_cast<spa_direction>(-1);
             Side side = Side::UNDEFINED;
             std::uint32_t parentNode = 0;
         };
@@ -84,6 +84,7 @@ namespace Soundux
             std::uint32_t version = 0;
             std::string defaultMicrophone;
             std::string defaultMicrophoneBeforeSoundux;
+            std::string mutedMicrophoneName;
 
             spa_hook coreListener{};
             bool coreListenerAdded = false;
@@ -142,6 +143,7 @@ namespace Soundux
           private:
             void sync();
             bool createNullSink();
+            bool isNullSinkPort(const Port &port, const std::map<std::uint32_t, Node> &nodesSnapshot) const;
             bool createBoundNullSinkNode(pw_properties *props, const char *errorLabel, pw_proxy *&outProxy,
                                          std::uint32_t &outNodeId);
             bool createPassthroughGainNode(const std::string &nodeName, pw_proxy *&outProxy, std::uint32_t &outNodeId);

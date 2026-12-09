@@ -33,7 +33,7 @@ namespace Soundux
             AudioBackend() = default;
 
           public:
-            static std::shared_ptr<AudioBackend> createInstance(Enums::BackendType);
+            static std::shared_ptr<AudioBackend> createInstance(Enums::BackendType, bool allowFallback = true);
 
           public:
             virtual void destroy() = 0;

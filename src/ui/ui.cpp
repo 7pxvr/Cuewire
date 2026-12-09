@@ -11,6 +11,8 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 #if defined(SOUNDUX_UI_QT)
 #include <QFileDialog>
 #include <QString>
@@ -42,9 +44,11 @@ namespace Soundux::Objects
         }
 
         bool success = true;
+        std::set<std::string> seenApps;
         for (const auto &app : Globals::gAudioBackend->getRecordingApps())
         {
-            if (!app || isInternalAudioApp(app->application) || isInternalAudioApp(app->name))
+            if (!app || isInternalAudioApp(app->application) || isInternalAudioApp(app->name) ||
+                !seenApps.insert(app->application).second)
             {
                 continue;
             }
@@ -66,7 +70,7 @@ namespace Soundux::Objects
         {
             return false;
         }
-        return !sound.playbackDevice.isDefault || groupedMap.find(sound.id) != groupedMap.end();
+        return sound.isRemote || groupedMap.find(sound.id) != groupedMap.end();
     }
 
     bool Window::hasAnyUnpausedRemoteSound(std::optional<std::uint32_t> ignoreId) const
@@ -211,7 +215,7 @@ namespace Soundux::Objects
 
                 auto extension = file.extension().u8string();
                 std::transform(extension.begin(), extension.end(), extension.begin(),
-                               [](char c) { return std::tolower(c); });
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
                 if (extension != ".mp3" && extension != ".wav" && extension != ".flac" && extension != ".ogg")
                 {
                     continue;
@@ -250,6 +254,10 @@ namespace Soundux::Objects
                     sound.startMs = oldSound->startMs;
                     sound.endMs = oldSound->endMs;
                     sound.loudnessDb = oldSound->loudnessDb;
+                    if (oldSound->modifiedDate == sound.modifiedDate)
+                    {
+                        sound.durationMs = oldSound->durationMs;
+                    }
                 }
                 else
                 {
@@ -279,6 +287,28 @@ namespace Soundux::Objects
                 std::sort(rtn.begin(), rtn.end(),
                           [](const auto &first, const auto &second) { return first.name < second.name; });
                 break;
+            case Enums::SortMode::Custom: {
+                std::unordered_map<std::string, std::size_t> oldIndexByPath;
+                oldIndexByPath.reserve(tab.sounds.size());
+                for (std::size_t i = 0; i < tab.sounds.size(); ++i)
+                {
+                    oldIndexByPath.emplace(tab.sounds[i].path, i);
+                }
+                std::stable_sort(rtn.begin(), rtn.end(), [&](const auto &first, const auto &second) {
+                    const auto itA = oldIndexByPath.find(first.path);
+                    const auto itB = oldIndexByPath.find(second.path);
+                    if (itA != oldIndexByPath.end() && itB != oldIndexByPath.end())
+                    {
+                        return itA->second < itB->second;
+                    }
+                    if (itA != oldIndexByPath.end() || itB != oldIndexByPath.end())
+                    {
+                        return itA != oldIndexByPath.end();
+                    }
+                    return first.modifiedDate > second.modifiedDate;
+                });
+                break;
+            }
             }
 
             return rtn;
@@ -389,7 +419,17 @@ namespace Soundux::Objects
 
             if (Globals::gSettings.normalizeVolume && !sound->get().loudnessDb)
             {
-                sound->get().loudnessDb = Globals::gAudio.analyzeLoudnessDb(sound->get().path);
+                const std::string soundPath = sound->get().path;
+                Globals::gQueue.push_unique(0x4C4F5544ULL ^ static_cast<std::uintptr_t>(id), [id, soundPath] {
+                    if (auto db = Globals::gAudio.analyzeLoudnessDb(soundPath))
+                    {
+                        if (auto s = Globals::gData.getSound(id))
+                        {
+                            s->get().loudnessDb = db;
+                            Globals::gAudio.updatePlayingVolumes(id);
+                        }
+                    }
+                });
             }
 
             const auto mode = modeOverride.value_or(Globals::gSettings.playbackMode);
@@ -440,16 +480,36 @@ namespace Soundux::Objects
                 return true;
             };
 
+            auto playOnNullSink = [&sound]() -> std::optional<PlayingSound> {
+                auto sink = Globals::gAudio.ensureNullSink();
+                if (!sink)
+                {
+                    return std::nullopt;
+                }
+                if (auto played = Globals::gAudio.play(*sound, sink))
+                {
+                    return played;
+                }
+                Globals::gAudio.setup();
+                sink = Globals::gAudio.getNullSink();
+                if (!sink)
+                {
+                    return std::nullopt;
+                }
+                return Globals::gAudio.play(*sound, sink);
+            };
+
             if (mode == Enums::PlaybackMode::RemoteOnly)
             {
-                if (!Globals::gAudio.nullSink)
+                auto sink = Globals::gAudio.ensureNullSink();
+                if (!sink)
                 {
                     Fancy::fancy.logTime().failure() << "Failed to play remote sound " << id
                                                      << ": virtual sink unavailable" << std::endl;
                     onError(Enums::ErrorCode::FailedToPlay);
                     return std::nullopt;
                 }
-                auto remotePlayingSound = Globals::gAudio.play(*sound, Globals::gAudio.nullSink);
+                auto remotePlayingSound = playOnNullSink();
                 if (remotePlayingSound)
                 {
                     if (!routeRemoteOutputs(remotePlayingSound->id))
@@ -464,7 +524,7 @@ namespace Soundux::Objects
                 return std::nullopt;
             }
 
-            if (!Globals::gAudio.nullSink)
+            if (!Globals::gAudio.ensureNullSink())
             {
                 Fancy::fancy.logTime().warning() << "Virtual sink unavailable; playing sound " << id
                                                  << " locally only" << std::endl;
@@ -479,7 +539,7 @@ namespace Soundux::Objects
             }
 
             auto playingSound = Globals::gAudio.play(*sound);
-            auto remotePlayingSound = Globals::gAudio.play(*sound, Globals::gAudio.nullSink);
+            auto remotePlayingSound = playOnNullSink();
 
             if (playingSound && remotePlayingSound)
             {
@@ -526,7 +586,17 @@ namespace Soundux::Objects
 
             if (Globals::gSettings.normalizeVolume && !sound->get().loudnessDb)
             {
-                sound->get().loudnessDb = Globals::gAudio.analyzeLoudnessDb(sound->get().path);
+                const std::string soundPath = sound->get().path;
+                Globals::gQueue.push_unique(0x4C4F5544ULL ^ static_cast<std::uintptr_t>(id), [id, soundPath] {
+                    if (auto db = Globals::gAudio.analyzeLoudnessDb(soundPath))
+                    {
+                        if (auto s = Globals::gData.getSound(id))
+                        {
+                            s->get().loudnessDb = db;
+                            Globals::gAudio.updatePlayingVolumes(id);
+                        }
+                    }
+                });
             }
 
             const auto mode = modeOverride.value_or(Globals::gSettings.playbackMode);
@@ -745,7 +815,8 @@ namespace Soundux::Objects
 #if defined(__linux__)
         if (Globals::gAudioBackend)
         {
-            if (!Globals::gAudioBackend->stopSoundInput())
+            if ((includePassthrough || Globals::gAudioBackend->currentlyPassedThrough().empty()) &&
+                !Globals::gAudioBackend->stopSoundInput())
             {
                 onError(Enums::ErrorCode::FailedToMoveBack);
             }
@@ -940,7 +1011,9 @@ namespace Soundux::Objects
                 {
                     onError(Enums::ErrorCode::FailedToSetDefaultSource);
                 }
-                if (hasAnyRemotePlayingSound() && !inputSoundToActiveRecordingApps())
+                const bool hasActiveRemoteRoute =
+                    hasAnyRemotePlayingSound() || !Globals::gAudioBackend->currentlyPassedThrough().empty();
+                if (hasActiveRemoteRoute && !inputSoundToActiveRecordingApps())
                 {
                     onError(Enums::ErrorCode::FailedToMoveToSink);
                 }
@@ -952,9 +1025,11 @@ namespace Soundux::Objects
                     onError(Enums::ErrorCode::FailedToMoveBack);
                 }
 
+                const bool hasActiveRemoteRoute =
+                    hasAnyRemotePlayingSound() || !Globals::gAudioBackend->currentlyPassedThrough().empty();
                 for (const auto &outputApp : settings.outputs)
                 {
-                    if (!settings.outputs.empty() && hasAnyRemotePlayingSound())
+                    if (!settings.outputs.empty() && hasActiveRemoteRoute)
                     {
                         if (!Globals::gAudioBackend->inputSoundTo(Globals::gAudioBackend->getRecordingApp(outputApp)))
                         {
@@ -1041,6 +1116,57 @@ namespace Soundux::Objects
         }
 
         Fancy::fancy.logTime().failure() << "Failed to change sortMode for tab " << id << " tab does not exist"
+                                         << std::endl;
+        onError(Enums::ErrorCode::TabDoesNotExist);
+        return std::nullopt;
+    }
+    std::optional<Tab> Window::reorderTabSounds(const std::uint32_t &tabId,
+                                                const std::vector<std::uint32_t> &orderedIds)
+    {
+        auto tab = Globals::gData.getTab(tabId);
+        if (tab)
+        {
+            std::unordered_map<std::uint32_t, std::size_t> indexById;
+            indexById.reserve(tab->sounds.size());
+            for (std::size_t i = 0; i < tab->sounds.size(); ++i)
+            {
+                indexById.emplace(tab->sounds[i].id, i);
+            }
+
+            std::vector<Sound> reordered;
+            reordered.reserve(tab->sounds.size());
+            std::unordered_set<std::uint32_t> placed;
+            placed.reserve(orderedIds.size());
+
+            for (const auto id : orderedIds)
+            {
+                const auto it = indexById.find(id);
+                if (it != indexById.end() && placed.insert(id).second)
+                {
+                    reordered.emplace_back(tab->sounds[it->second]);
+                }
+            }
+            for (const auto &s : tab->sounds)
+            {
+                if (placed.find(s.id) == placed.end())
+                {
+                    reordered.emplace_back(s);
+                }
+            }
+
+            tab->sounds = std::move(reordered);
+            tab->sortMode = Enums::SortMode::Custom;
+            auto newTab = Globals::gData.setTab(tabId, *tab);
+            if (newTab)
+            {
+#if defined(__linux__)
+                Globals::gHotKeys.refreshWaylandGlobalShortcuts();
+#endif
+                return newTab;
+            }
+        }
+
+        Fancy::fancy.logTime().failure() << "Failed to reorder sounds for tab " << tabId << " tab does not exist"
                                          << std::endl;
         onError(Enums::ErrorCode::TabDoesNotExist);
         return std::nullopt;
@@ -1219,33 +1345,15 @@ namespace Soundux::Objects
     }
     bool Window::startPassthrough(const std::string &name)
     {
-        bool success = true;
-        if (Globals::gAudioBackend && !Globals::gSettings.outputs.empty())
+        if (!Globals::gAudioBackend)
         {
-            for (const auto &outputApp : Globals::gSettings.outputs)
-            {
-                if (!Globals::gAudioBackend->inputSoundTo(Globals::gAudioBackend->getRecordingApp(outputApp)))
-                {
-                    onError(Enums::ErrorCode::FailedToMoveToSink);
-                    success = false;
-                }
-            }
-
-            if (success)
-            {
-                if (!Globals::gAudioBackend->passthroughFrom(Globals::gAudioBackend->getPlaybackApp(name)))
-                {
-                    success = false;
-                }
-            }
-
-            if (!success)
-            {
-                onError(Enums::ErrorCode::FailedToStartPassthrough);
-            }
+            return false;
         }
-        else if (Globals::gAudioBackend && Globals::gSettings.useAsDefaultDevice)
+
+        bool success = false;
+        if (Globals::gSettings.useAsDefaultDevice)
         {
+            success = true;
             if (!inputSoundToActiveRecordingApps())
             {
                 onError(Enums::ErrorCode::FailedToMoveToSink);
@@ -1255,10 +1363,36 @@ namespace Soundux::Objects
             {
                 success = false;
             }
-            if (!success)
+        }
+        else if (!Globals::gSettings.outputs.empty())
+        {
+            bool anyInputLinked = false;
+            for (const auto &outputApp : Globals::gSettings.outputs)
             {
-                onError(Enums::ErrorCode::FailedToStartPassthrough);
+                if (Globals::gAudioBackend->inputSoundTo(Globals::gAudioBackend->getRecordingApp(outputApp)))
+                {
+                    anyInputLinked = true;
+                }
+                else
+                {
+                    onError(Enums::ErrorCode::FailedToMoveToSink);
+                }
             }
+
+            if (anyInputLinked &&
+                Globals::gAudioBackend->passthroughFrom(Globals::gAudioBackend->getPlaybackApp(name)))
+            {
+                success = true;
+            }
+        }
+
+        if (!success)
+        {
+            if (!hasAnyRemotePlayingSound() && Globals::gAudioBackend->currentlyPassedThrough().empty())
+            {
+                Globals::gAudioBackend->stopSoundInput();
+            }
+            onError(Enums::ErrorCode::FailedToStartPassthrough);
         }
 
         return success;
@@ -1267,18 +1401,17 @@ namespace Soundux::Objects
     {
         if (Globals::gAudioBackend)
         {
-            if (Globals::gAudio.getPlayingSounds().empty() &&
-                Globals::gAudioBackend->currentlyPassedThrough().size() == 1)
+            if (!Globals::gAudioBackend->stopPassthrough(name))
+            {
+                onError(Enums::ErrorCode::FailedToMoveBackPassthrough);
+            }
+
+            if (!hasAnyRemotePlayingSound() && Globals::gAudioBackend->currentlyPassedThrough().empty())
             {
                 if (!Globals::gAudioBackend->stopSoundInput())
                 {
                     onError(Enums::ErrorCode::FailedToMoveBack);
                 }
-            }
-
-            if (!Globals::gAudioBackend->stopPassthrough(name))
-            {
-                onError(Enums::ErrorCode::FailedToMoveBackPassthrough);
             }
         }
     }
@@ -1584,6 +1717,10 @@ namespace Soundux::Objects
         if (startMs && *startMs == 0)
         {
             startMs = std::nullopt;
+        }
+        if (endMs && *endMs == 0)
+        {
+            endMs = std::nullopt;
         }
         if (endMs && startMs && *endMs <= *startMs)
         {

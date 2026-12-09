@@ -1,5 +1,6 @@
 #include "misc.hpp"
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QStringList>
 #include <chrono>
 #include <exception>
@@ -22,9 +23,16 @@ namespace Soundux
     namespace
     {
         bool runProcess(const std::string &program, const std::vector<std::string> &args,
-                        std::string *stdOut = nullptr)
+                        std::string *stdOut = nullptr, int timeoutMs = 15000)
         {
             QProcess process;
+            if (program == "pactl")
+            {
+                QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+                env.insert(QStringLiteral("LC_ALL"), QStringLiteral("C"));
+                env.insert(QStringLiteral("LC_MESSAGES"), QStringLiteral("C"));
+                process.setProcessEnvironment(env);
+            }
             QStringList qArgs;
             qArgs.reserve(static_cast<qsizetype>(args.size()));
             for (const auto &arg : args)
@@ -37,8 +45,15 @@ namespace Soundux
             {
                 return false;
             }
-            if (!process.waitForFinished(-1))
+            process.closeWriteChannel();
+            if (!process.waitForFinished(timeoutMs))
             {
+                process.terminate();
+                if (!process.waitForFinished(1000))
+                {
+                    process.kill();
+                    process.waitForFinished(1000);
+                }
                 return false;
             }
 
@@ -50,22 +65,22 @@ namespace Soundux
         }
     } // namespace
 
-    bool Helpers::run(const std::string &program, const std::vector<std::string> &args)
+    bool Helpers::run(const std::string &program, const std::vector<std::string> &args, int timeoutMs)
     {
-        return runProcess(program, args);
+        return runProcess(program, args, nullptr, timeoutMs);
     }
     std::pair<std::string, bool> Helpers::getResultCompact(const std::string &program,
-                                                           const std::vector<std::string> &args)
+                                                           const std::vector<std::string> &args, int timeoutMs)
     {
         std::string result;
-        const bool ok = runProcess(program, args, &result);
+        const bool ok = runProcess(program, args, &result, timeoutMs);
         return std::make_pair(result, ok);
     }
     std::pair<std::vector<std::string>, bool> Helpers::getResult(const std::string &program,
-                                                                 const std::vector<std::string> &args)
+                                                                 const std::vector<std::string> &args, int timeoutMs)
     {
         std::string output;
-        const bool success = runProcess(program, args, &output);
+        const bool success = runProcess(program, args, &output, timeoutMs);
         std::stringstream result(output);
 
         std::vector<std::string> rtn;

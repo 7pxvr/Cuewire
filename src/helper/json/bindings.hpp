@@ -64,6 +64,7 @@ namespace nlohmann
                 {"startMs", obj.startMs},
                 {"endMs", obj.endMs},
                 {"loudnessDb", obj.loudnessDb},
+                {"durationMs", obj.durationMs},
                 {"modifiedDate", obj.modifiedDate},
             };
         }
@@ -97,6 +98,10 @@ namespace nlohmann
             if (j.find("loudnessDb") != j.end() && j.at("loudnessDb").is_number())
             {
                 obj.loudnessDb = j.at("loudnessDb").get<float>();
+            }
+            if (j.find("durationMs") != j.end() && j.at("durationMs").is_number())
+            {
+                obj.durationMs = j.at("durationMs").get<std::uint64_t>();
             }
         }
     };

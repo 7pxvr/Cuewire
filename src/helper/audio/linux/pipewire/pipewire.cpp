@@ -70,7 +70,10 @@ namespace Soundux::Objects
             {
                 return Side::MONO;
             }
-            return Side::UNDEFINED;
+            if (ch != "unknown")
+            {
+                return Side::UNDEFINED;
+            }
         }
 
         if (const auto *rawPortName = spa_dict_lookup(props, "port.name"); rawPortName && *rawPortName != '\0')
@@ -93,11 +96,13 @@ namespace Soundux::Objects
             {
                 return Side::UNDEFINED;
             }
-            if (portName.back() == '1' || portName.back() == 'l')
+            if (portName.back() == '1' || endsWith(portName, "_l") || endsWith(portName, "-l") ||
+                endsWith(portName, " l"))
             {
                 return Side::LEFT;
             }
-            if (portName.back() == '2' || portName.back() == 'r')
+            if (portName.back() == '2' || endsWith(portName, "_r") || endsWith(portName, "-r") ||
+                endsWith(portName, " r"))
             {
                 return Side::RIGHT;
             }
@@ -127,7 +132,11 @@ namespace Soundux::Objects
             {
             }
         }
-        if (spa_dict_lookup(props, "stream.monitor"))
+        if (const auto *mon = spa_dict_lookup(props, "stream.monitor"); mon && strcmp(mon, "false") != 0)
+        {
+            self.isMonitor = true;
+        }
+        if (const auto *capSink = spa_dict_lookup(props, "stream.capture.sink"); capSink && strcmp(capSink, "true") == 0)
         {
             self.isMonitor = true;
         }
@@ -252,7 +261,7 @@ namespace Soundux::Objects
     void PipeWire::sync()
     {
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
-        if (!core || !loop)
+        if (!core || !loop || disconnected)
         {
             return;
         }
@@ -281,7 +290,9 @@ namespace Soundux::Objects
             auto *info = reinterpret_cast<std::pair<PipeWire *, int *> *>(data);
             if (info && info->second)
             {
-                if (id == PW_ID_CORE && seq == *info->second)
+                const bool isDisconnect =
+                    (id == PW_ID_CORE && (res == -EPIPE || res == -ECONNRESET || res == -ESHUTDOWN));
+                if ((id == PW_ID_CORE && seq == *info->second) || isDisconnect)
                 {
                     Fancy::fancy.logTime() << "Core Failure - Seq " << seq << " - Res " << res << ": "
                                            << (message ? message : "unknown") << std::endl;
@@ -298,7 +309,7 @@ namespace Soundux::Objects
         if (pending >= 0)
         {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-            while (pending != -1)
+            while (pending != -1 && !disconnected)
             {
                 const int iterRes = pw_loop_iterate(pwLoop, 25);
                 if (iterRes < 0 && iterRes != -EINTR)
@@ -522,9 +533,17 @@ namespace Soundux::Objects
                     }
                 }
             };
-            for (auto &[app, links] : thiz->soundInputLinks)
+            for (auto it = thiz->soundInputLinks.begin(); it != thiz->soundInputLinks.end();)
             {
-                pruneByLinkId(links);
+                pruneByLinkId(it->second);
+                if (it->second.empty())
+                {
+                    it = thiz->soundInputLinks.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
             }
             for (auto &[app, entry] : thiz->passthroughEntries)
             {
@@ -532,6 +551,11 @@ namespace Soundux::Objects
             }
             pruneByLinkId(thiz->appCapture.links);
             thiz->graphChanged = true;
+        }
+
+        if (id == thiz->nullSinkNodeId)
+        {
+            thiz->nullSinkNodeId = 0;
         }
 
         if (thiz->nodes->erase(id) > 0)
@@ -677,6 +701,12 @@ namespace Soundux::Objects
             return;
         }
 
+        if (!mutedMicrophoneName.empty() && registry && core && !disconnected)
+        {
+            muteInput(false);
+        }
+        mutedMicrophoneName.clear();
+
         if (usingSounduxAsDefaultSource && metadata && core && !disconnected)
         {
             revertDefault();
@@ -790,10 +820,11 @@ namespace Soundux::Objects
             sync();
             std::size_t inCount = 0;
             std::size_t outCount = 0;
+            auto nodesSnapshot = this->nodes.copy();
             auto snapshot = this->ports.copy();
             for (const auto &[portId, port] : snapshot)
             {
-                if (port.parentNode == nullSinkNodeId || port.portAlias.find("soundux_sink") != std::string::npos)
+                if (isNullSinkPort(port, nodesSnapshot))
                 {
                     if (port.direction == SPA_DIRECTION_INPUT)
                     {
@@ -812,6 +843,21 @@ namespace Soundux::Objects
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         return true;
+    }
+
+    bool PipeWire::isNullSinkPort(const Port &port, const std::map<std::uint32_t, Node> &nodesSnapshot) const
+    {
+        if (nullSinkNodeId != 0)
+        {
+            return port.parentNode == nullSinkNodeId;
+        }
+        if (auto it = nodesSnapshot.find(port.parentNode);
+            it != nodesSnapshot.end() && it->second.rawName == "soundux_sink")
+        {
+            return true;
+        }
+        return port.portAlias.find("soundux_sink") != std::string::npos ||
+               port.portAlias.find("Cuewire Virtual Sink") != std::string::npos;
     }
 
     bool PipeWire::createBoundNullSinkNode(pw_properties *props, const char *errorLabel, pw_proxy *&outProxy,
@@ -956,6 +1002,10 @@ namespace Soundux::Objects
 
     std::optional<int> PipeWire::linkPorts(std::uint32_t in, std::uint32_t out)
     {
+        if (!core || disconnected)
+        {
+            return std::nullopt;
+        }
         pw_properties *props = PipeWireApi::properties_new(nullptr, nullptr);
 
         PipeWireApi::properties_set(props, PW_KEY_APP_NAME, "soundux");
@@ -1111,7 +1161,9 @@ namespace Soundux::Objects
             {
                 continue;
             }
-            if (identity == app || node.applicationBinary == app)
+            const bool binaryMatches =
+                !LinuxAudioAppName::isRuntimeName(app) && node.applicationBinary == app;
+            if (identity == app || binaryMatches)
             {
                 PipeWirePlaybackApp app;
                 app.pid = node.pid;
@@ -1141,7 +1193,9 @@ namespace Soundux::Objects
             {
                 continue;
             }
-            if (identity == app || node.applicationBinary == app)
+            const bool binaryMatches =
+                !LinuxAudioAppName::isRuntimeName(app) && node.applicationBinary == app;
+            if (identity == app || binaryMatches)
             {
                 PipeWireRecordingApp app;
                 app.pid = node.pid;
@@ -1181,10 +1235,20 @@ namespace Soundux::Objects
     bool PipeWire::muteInput(bool state)
     {
         std::lock_guard<std::recursive_mutex> lock(pipewireMutex);
+        if (!registry || !core || disconnected)
+        {
+            return false;
+        }
+        const std::string targetMic =
+            (!state && !mutedMicrophoneName.empty()) ? mutedMicrophoneName : defaultMicrophone;
+        if (targetMic.empty())
+        {
+            return false;
+        }
         auto copy = nodes.copy();
         for (const auto &node : copy)
         {
-            if (node.second.rawName == defaultMicrophone)
+            if (node.second.rawName == targetMic)
             {
                 auto *boundNode =
                     reinterpret_cast<pw_node *>(pw_registry_bind(registry, node.second.id, PW_TYPE_INTERFACE_Node,
@@ -1211,6 +1275,14 @@ namespace Soundux::Objects
 
                     PipeWireApi::proxy_destroy(reinterpret_cast<pw_proxy *>(boundNode));
                     sync();
+                    if (state)
+                    {
+                        mutedMicrophoneName = targetMic;
+                    }
+                    else
+                    {
+                        mutedMicrophoneName.clear();
+                    }
 
                     return true;
                 }
@@ -1251,16 +1323,19 @@ namespace Soundux::Objects
             const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
                                              node.rawName);
             if (!isRecordingStream(node) || node.isMonitor || isInternalAppName(identity) ||
-                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary))
+                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary) ||
+                isInternalAppName(node.rawName))
             {
                 continue;
             }
-            if (identity != app->application && node.applicationBinary != app->application)
+            const bool binaryMatches =
+                !LinuxAudioAppName::isRuntimeName(app->application) && node.applicationBinary == app->application;
+            if (identity != app->application && !binaryMatches)
                 continue;
 
             for (const auto &[portId, port] : ports)
             {
-                if (port.direction == SPA_DIRECTION_OUTPUT && port.portAlias.find("soundux_sink") != std::string::npos)
+                if (port.direction == SPA_DIRECTION_OUTPUT && isNullSinkPort(port, nodes))
                 {
                     for (const auto &nodePort : nodePorts(nodes, ports, nodeId))
                     {
@@ -1351,11 +1426,13 @@ namespace Soundux::Objects
             const auto identity = appIdentity(node.pid, node.applicationBinary, node.applicationIdentifiers,
                                              node.rawName);
             if (!isPlaybackStream(node) || node.isMonitor || isInternalAppName(identity) ||
-                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary))
+                isInternalAppName(node.name) || isInternalAppName(node.applicationBinary) ||
+                isInternalAppName(node.rawName))
             {
                 continue;
             }
-            if (identity != appId && node.applicationBinary != appId)
+            const bool binaryMatches = !LinuxAudioAppName::isRuntimeName(appId) && node.applicationBinary == appId;
+            if (identity != appId && !binaryMatches)
             {
                 continue;
             }
@@ -1463,11 +1540,12 @@ namespace Soundux::Objects
 
             if (success)
             {
+                bool gainToSinkLinked = false;
+                auto nodesSnapshot = this->nodes.copy();
                 auto ports = this->ports.copy();
                 for (const auto &[sinkInId, sinkInPort] : ports)
                 {
-                    if (sinkInPort.direction != SPA_DIRECTION_INPUT ||
-                        sinkInPort.portAlias.find("soundux_sink") == std::string::npos ||
+                    if (sinkInPort.direction != SPA_DIRECTION_INPUT || !isNullSinkPort(sinkInPort, nodesSnapshot) ||
                         sinkInPort.side == Side::UNDEFINED)
                     {
                         continue;
@@ -1479,10 +1557,12 @@ namespace Soundux::Objects
                             if (auto link = linkPorts(sinkInId, gainOutId))
                             {
                                 entry.links.emplace(std::make_pair(sinkInId, gainOutId), *link);
+                                gainToSinkLinked = true;
                             }
                         }
                     }
                 }
+                success = gainToSinkLinked;
             }
         }
 
@@ -1503,10 +1583,11 @@ namespace Soundux::Objects
             }
 
             std::vector<std::pair<std::uint32_t, Port>> sinkInputs;
+            auto nodesSnapshot = this->nodes.copy();
             auto ports = this->ports.copy();
             for (const auto &[portId, port] : ports)
             {
-                if (port.direction == SPA_DIRECTION_INPUT && port.portAlias.find("soundux_sink") != std::string::npos)
+                if (port.direction == SPA_DIRECTION_INPUT && isNullSinkPort(port, nodesSnapshot))
                 {
                     sinkInputs.emplace_back(portId, port);
                 }
@@ -1699,24 +1780,34 @@ namespace Soundux::Objects
             return;
         }
 
+        auto nodesSnapshot = this->nodes.copy();
         auto snapshot = this->ports.copy();
         for (auto &[appId, entry] : passthroughEntries)
         {
+            std::vector<std::pair<std::uint32_t, Port>> targetInputs;
             if (entry.gainNodeId == 0 && entry.gainNodeName.empty())
             {
-                continue;
-            }
-            std::vector<std::pair<std::uint32_t, Port>> gainInputs;
-            for (const auto &[portId, port] : snapshot)
-            {
-                if (port.direction == SPA_DIRECTION_INPUT &&
-                    (port.parentNode == entry.gainNodeId ||
-                     port.portAlias.find(entry.gainNodeName) != std::string::npos))
+                for (const auto &[portId, port] : snapshot)
                 {
-                    gainInputs.emplace_back(portId, port);
+                    if (port.direction == SPA_DIRECTION_INPUT && isNullSinkPort(port, nodesSnapshot))
+                    {
+                        targetInputs.emplace_back(portId, port);
+                    }
                 }
             }
-            linkPlaybackAppToPorts(appId, gainInputs, entry.links);
+            else
+            {
+                for (const auto &[portId, port] : snapshot)
+                {
+                    if (port.direction == SPA_DIRECTION_INPUT &&
+                        (port.parentNode == entry.gainNodeId ||
+                         port.portAlias.find(entry.gainNodeName) != std::string::npos))
+                    {
+                        targetInputs.emplace_back(portId, port);
+                    }
+                }
+            }
+            linkPlaybackAppToPorts(appId, targetInputs, entry.links);
         }
 
         if (!appCapture.appId.empty() && appCapture.sinkNodeId != 0)
