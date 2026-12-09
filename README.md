@@ -24,7 +24,7 @@ The app automatically monitors applications via PipeWire events and remembers ou
     <a href="https://github.com/Soundux/Soundux/blob/master/i18n/LISEZMOI.md">[French]</a>
     <a href="https://github.com/Soundux/Soundux/blob/master/i18n/ПРОЧТИМЕНЯ.md">[Russian]</a>
     <br><br><br>
-    <img src="assets/logo.gif" height="200"/>
+    <img src="assets/cuewire.svg" height="160" alt="Cuewire"/>
     <br>
     <h6>Cuewire — A Linux soundboard & audio router 🔊</h6>
     <br>
@@ -45,22 +45,9 @@ The app automatically monitors applications via PipeWire events and remembers ou
     <a href="https://github.com/7pxvr/Cuewire/blob/master/LICENSE">
       <img src="https://img.shields.io/github/license/7pxvr/Cuewire.svg?style=flat-square" alt="License" />
     </a>
-    <a href="https://discord.gg/4HwSGN4Ec2">
-      <img src="https://img.shields.io/discord/697348809591750706?label=discord&style=flat-square" alt="Discord" />
-    </a>
-    <a href="https://matrix.to/#/!XlIlRgKzoRavKnurkt:matrix.org">
-      <img src="https://img.shields.io/badge/chat-matrix%20space-blue?style=flat-square" alt="Matrix" />
-    </a>
     <br>
     <a href="https://github.com/7pxvr/Cuewire/actions/workflows/compile_arch.yml">
       <img src="https://img.shields.io/github/actions/workflow/status/7pxvr/Cuewire/compile_arch.yml?branch=master&label=pacman%20package&style=flat-square" alt="Pacman package build" />
-    </a>
-    <hr>
-    <a href="https://discord.com/invite/4HwSGN4Ec2">
-      <img src="https://invidget.switchblade.xyz/4HwSGN4Ec2" alt="Discord Invite"/>
-    </a>
-    <a href="https://hosted.weblate.org/engage/soundux/">
-      <img src="https://hosted.weblate.org/widgets/soundux/-/frontend/multi-green.svg" alt="Translation status" />
     </a>
   </p>
 </div>
@@ -86,7 +73,7 @@ Please refer to your distro instructions on how to install
 - [pulseaudio](https://gitlab.freedesktop.org/pulseaudio/pulseaudio) / [pipewire](https://pipewire.org/) >= 0.3.26
 - Qt 6 Base and Qt 6 SVG
 - X11 libraries (`libx11`, `libxi`, `libxtst`) for legacy X11 hotkey/PTT support
-- [yt-dlp](https://github.com/yt-dlp/yt-dlp) or [youtube-dl](https://youtube-dl.org/) & [ffmpeg](https://www.ffmpeg.org/) (optional, for downloader support)
+- [yt-dlp](https://github.com/yt-dlp/yt-dlp) & [ffmpeg](https://www.ffmpeg.org/) (optional, for downloader & recorder support)
 
 # 📥 Installation
 

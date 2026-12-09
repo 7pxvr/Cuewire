@@ -169,6 +169,16 @@ namespace Soundux::Objects
             return QIcon::fromTheme(QStringLiteral("soundux"));
         }
 
+        QIcon loadTrayIcon()
+        {
+            QIcon trayIcon(QStringLiteral(":/assets/cuewire-tray.png"));
+            if (!trayIcon.isNull())
+            {
+                return trayIcon;
+            }
+            return loadAppIcon();
+        }
+
         bool isDarkUiTheme()
         {
             if (Globals::gSettings.theme == Enums::Theme::Dark)
@@ -2337,7 +2347,7 @@ namespace Soundux::Objects
         trayMenu->addSeparator();
         trayMenu->addAction(QObject::tr("Quit"), [this] { app->quit(); });
 
-        trayIcon = new QSystemTrayIcon(loadAppIcon(), mainWindow.get());
+        trayIcon = new QSystemTrayIcon(loadTrayIcon(), mainWindow.get());
         trayIcon->setToolTip(QStringLiteral("Cuewire"));
         trayIcon->setContextMenu(trayMenu);
         QObject::connect(trayIcon, &QSystemTrayIcon::activated, mainWindow.get(),
