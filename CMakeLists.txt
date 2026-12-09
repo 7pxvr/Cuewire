@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.10)
-project(cuewire VERSION 0.3.3 DESCRIPTION "A Linux soundboard and audio router")
+project(cuewire VERSION 0.3.4 DESCRIPTION "A Linux soundboard and audio router")
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.10)
-set(FULL_VERSION_STRING "0.3.3" CACHE STRING "Full Cuewire version string")
+set(FULL_VERSION_STRING "0.3.4" CACHE STRING "Full Cuewire version string")
 find_package(Git QUIET)
 if (Git_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
     execute_process(
