@@ -19,18 +19,51 @@ if (Git_FOUND AND EXISTS "${CMAKE_SOURCE_DIR}/.git")
 endif()
 option(USE_FLATPAK "Allows the program to run under flatpak" OFF)
 
-file(GLOB src
-    "src/*.cpp"
-    "src/*/*.cpp"
-    "src/*/*/*.cpp"
-    "src/*/*/*/*.cpp"
-    "src/*/*/*/*/*.cpp"
+set(src
+    src/main.cpp
+    src/core/config/config.cpp
+    src/core/hotkeys/hotkeys.cpp
+    src/core/objects/data.cpp
+    src/helper/audio/audio.cpp
+    src/helper/icons/forward.cpp
+    src/helper/icons/icons.cpp
+    src/helper/misc/misc.cpp
+    src/helper/queue/queue.cpp
+    src/helper/systeminfo/systeminfo.cpp
+    src/helper/version/check.cpp
+    src/helper/ytdl/youtube-dl.cpp
+    src/ui/ui.cpp
 )
 
 if (UNIX)
-    list(APPEND src "src/ui/impl/qt/resources.qrc")
-else()
-    list(FILTER src EXCLUDE REGEX ".*/src/ui/impl/qt/.*")
+    list(APPEND src
+        src/core/hotkeys/linux/x11.cpp
+        src/helper/audio/linux/backend.cpp
+        src/helper/audio/linux/pipewire/forward.cpp
+        src/helper/audio/linux/pipewire/pipewire.cpp
+        src/helper/audio/linux/pipewire/pipewire_routing.cpp
+        src/helper/audio/linux/pulseaudio/forward.cpp
+        src/helper/audio/linux/pulseaudio/pulseaudio.cpp
+        src/helper/systeminfo/linux/linux-info.cpp
+        src/ui/impl/qt/ui_helpers.cpp
+        src/ui/impl/qt/dialogs.hpp
+        src/ui/impl/qt/dialogs.cpp
+        src/ui/impl/qt/settings_dialog.cpp
+        src/ui/impl/qt/soundpad_dialogs.hpp
+        src/ui/impl/qt/trim_dialog.cpp
+        src/ui/impl/qt/hotkey_overview_dialog.cpp
+        src/ui/impl/qt/recorder_dialog.cpp
+        src/ui/impl/qt/qt_window.cpp
+        src/ui/impl/qt/qt_window_views.cpp
+        src/ui/impl/qt/qt_window_mixer.cpp
+        src/ui/impl/qt/resources.qrc
+    )
+elseif (WIN32)
+    list(APPEND src
+        src/core/hotkeys/windows/windows.cpp
+        src/helper/audio/windows/winsound.cpp
+        src/helper/systeminfo/windows/windows-info.cpp
+    )
 endif()
 
 if (WIN32)
