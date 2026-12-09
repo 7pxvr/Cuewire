@@ -45,6 +45,12 @@ The app automatically monitors applications via PipeWire events and remembers ou
     <a href="https://github.com/7pxvr/Cuewire/blob/master/LICENSE">
       <img src="https://img.shields.io/github/license/7pxvr/Cuewire.svg?style=flat-square" alt="License" />
     </a>
+    <a href="https://aur.archlinux.org/packages/cuewire">
+      <img src="https://img.shields.io/aur/version/cuewire?style=flat-square&label=AUR%20cuewire" alt="AUR cuewire" />
+    </a>
+    <a href="https://aur.archlinux.org/packages/cuewire-bin">
+      <img src="https://img.shields.io/aur/version/cuewire-bin?style=flat-square&label=AUR%20cuewire-bin" alt="AUR cuewire-bin" />
+    </a>
     <br>
     <a href="https://github.com/7pxvr/Cuewire/actions/workflows/compile_arch.yml">
       <img src="https://img.shields.io/github/actions/workflow/status/7pxvr/Cuewire/compile_arch.yml?branch=master&label=pacman%20package&style=flat-square" alt="Pacman package build" />
