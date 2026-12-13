@@ -352,11 +352,34 @@ namespace Soundux::Objects
             }
 
           protected:
-            void startDrag(Qt::DropActions supportedActions) override
+            QMimeData *mimeData(const QList<QTreeWidgetItem *> &items) const override
+            {
+                QMimeData *md = QTreeWidget::mimeData(items);
+                if (!md)
+                {
+                    md = new QMimeData();
+                }
+                std::vector<std::uint32_t> ids;
+                ids.reserve(static_cast<std::size_t>(items.size()));
+                for (QTreeWidgetItem *it : items)
+                {
+                    if (it)
+                    {
+                        ids.push_back(it->data(0, Qt::UserRole).toUInt());
+                    }
+                }
+                if (!ids.empty())
+                {
+                    md->setData(QLatin1String(kSoundIdsMime), encodeSoundIdsMime(ids));
+                }
+                return md;
+            }
+
+            void startDrag(Qt::DropActions /*supportedActions*/) override
             {
                 internalDropCompleted = false;
                 QPointer<ReorderableTreeWidget> self(this);
-                QTreeWidget::startDrag(supportedActions);
+                QTreeWidget::startDrag(Qt::MoveAction | Qt::CopyAction);
                 if (!self)
                 {
                     return;
@@ -485,10 +508,29 @@ namespace Soundux::Objects
                     return;
                 }
 
-                QMimeData *md = mimeData({item});
+                QList<QListWidgetItem *> dragItems = selectedItems();
+                if (dragItems.isEmpty() || !dragItems.contains(item))
+                {
+                    dragItems = {item};
+                }
+
+                QMimeData *md = mimeData(dragItems);
                 if (!md)
                 {
-                    return;
+                    md = new QMimeData();
+                }
+                std::vector<std::uint32_t> ids;
+                ids.reserve(static_cast<std::size_t>(dragItems.size()));
+                for (QListWidgetItem *it : dragItems)
+                {
+                    if (it)
+                    {
+                        ids.push_back(it->data(Qt::UserRole).toUInt());
+                    }
+                }
+                if (!ids.empty())
+                {
+                    md->setData(QLatin1String(kSoundIdsMime), encodeSoundIdsMime(ids));
                 }
 
                 dragSourceRow = row(item);
@@ -501,7 +543,7 @@ namespace Soundux::Objects
                 }
 
                 QPointer<ReorderableListWidget> self(this);
-                drag->exec(Qt::MoveAction);
+                drag->exec(Qt::MoveAction | Qt::CopyAction, Qt::MoveAction);
                 if (self)
                 {
                     self->dragSourceRow = -1;
@@ -641,6 +683,218 @@ namespace Soundux::Objects
                 {
                     urlDropFn(event->mimeData()->urls());
                     event->acceptProposedAction();
+                }
+            }
+        };
+
+        class DroppableTabBar : public QTabBar
+        {
+            std::function<void(const std::vector<std::uint32_t> &, int, bool)> soundDropFn;
+            std::function<void(const QList<QUrl> &, int)> urlDropFn;
+            int hoveredDropTab = -1;
+
+          public:
+            DroppableTabBar(std::function<void(const std::vector<std::uint32_t> &, int, bool)> onSoundDrop,
+                            std::function<void(const QList<QUrl> &, int)> onUrlDrop, QWidget *parent = nullptr)
+                : QTabBar(parent), soundDropFn(std::move(onSoundDrop)), urlDropFn(std::move(onUrlDrop))
+            {
+                setAcceptDrops(true);
+            }
+
+          protected:
+            void dragEnterEvent(QDragEnterEvent *event) override { handleDrag(event); }
+            void dragMoveEvent(QDragMoveEvent *event) override { handleDrag(event); }
+
+            void dragLeaveEvent(QDragLeaveEvent *event) override
+            {
+                if (hoveredDropTab != -1)
+                {
+                    hoveredDropTab = -1;
+                    update();
+                }
+                QTabBar::dragLeaveEvent(event);
+            }
+
+            void wheelEvent(QWheelEvent *event) override
+            {
+                if (count() > 1)
+                {
+                    const int delta = event->angleDelta().y() != 0 ? event->angleDelta().y() : event->angleDelta().x();
+                    if (delta != 0)
+                    {
+                        const int step = delta > 0 ? -1 : 1;
+                        const int next = (currentIndex() + step + count()) % count();
+                        setCurrentIndex(next);
+                        event->accept();
+                        return;
+                    }
+                }
+                QTabBar::wheelEvent(event);
+            }
+
+            void dropEvent(QDropEvent *event) override
+            {
+                const int idx = tabAt(event->position().toPoint());
+                hoveredDropTab = -1;
+                update();
+
+                if (idx >= 0 && event->mimeData())
+                {
+                    if (event->mimeData()->hasFormat(QLatin1String(kSoundIdsMime)) && soundDropFn)
+                    {
+                        const auto ids = parseSoundIdsMime(event->mimeData());
+                        if (!ids.empty())
+                        {
+                            const bool copyOnly = (event->modifiers() & Qt::ControlModifier) != 0;
+                            soundDropFn(ids, idx, copyOnly);
+                            // Always accept as CopyAction so source QTreeWidget never deletes rows behind our back.
+                            event->setDropAction(Qt::CopyAction);
+                            event->accept();
+                            return;
+                        }
+                    }
+                    else if (event->mimeData()->hasUrls() && hasDroppableAudioUrl(event->mimeData()->urls()) &&
+                             urlDropFn)
+                    {
+                        urlDropFn(event->mimeData()->urls(), idx);
+                        event->setDropAction(Qt::CopyAction);
+                        event->accept();
+                        return;
+                    }
+                }
+                event->ignore();
+            }
+
+            void paintEvent(QPaintEvent *event) override
+            {
+                QTabBar::paintEvent(event);
+                if (hoveredDropTab >= 0 && hoveredDropTab < count())
+                {
+                    QPainter p(this);
+                    p.setRenderHint(QPainter::Antialiasing, true);
+                    QColor hl = palette().color(QPalette::Highlight);
+                    QColor fill = hl;
+                    fill.setAlpha(45);
+                    p.setBrush(fill);
+                    p.setPen(QPen(hl, 2.0));
+                    p.drawRoundedRect(tabRect(hoveredDropTab).adjusted(1, 1, -2, -2), 4.0, 4.0);
+                }
+            }
+
+          private:
+            template <typename DragEvt> void handleDrag(DragEvt *event)
+            {
+                const int idx = tabAt(event->position().toPoint());
+                bool canAccept = false;
+                if (idx >= 0 && event->mimeData())
+                {
+                    if (event->mimeData()->hasFormat(QLatin1String(kSoundIdsMime)))
+                    {
+                        const bool copyOnly = (event->modifiers() & Qt::ControlModifier) != 0;
+                        event->setDropAction(copyOnly ? Qt::CopyAction : Qt::MoveAction);
+                        canAccept = true;
+                    }
+                    else if (event->mimeData()->hasUrls() && hasDroppableAudioUrl(event->mimeData()->urls()))
+                    {
+                        event->setDropAction(Qt::CopyAction);
+                        canAccept = true;
+                    }
+                }
+
+                const int nextHover = canAccept ? idx : -1;
+                if (hoveredDropTab != nextHover)
+                {
+                    hoveredDropTab = nextHover;
+                    update();
+                }
+
+                if (canAccept)
+                {
+                    event->accept();
+                }
+                else
+                {
+                    event->ignore();
+                }
+            }
+        };
+
+        class DroppableFavoritesButton : public QToolButton
+        {
+            std::function<void(const std::vector<std::uint32_t> &)> soundDropFn;
+            bool dropHovered = false;
+
+          public:
+            explicit DroppableFavoritesButton(std::function<void(const std::vector<std::uint32_t> &)> onSoundDrop,
+                                              QWidget *parent = nullptr)
+                : QToolButton(parent), soundDropFn(std::move(onSoundDrop))
+            {
+                setAcceptDrops(true);
+            }
+
+          protected:
+            void dragEnterEvent(QDragEnterEvent *event) override
+            {
+                if (event->mimeData() && event->mimeData()->hasFormat(QLatin1String(kSoundIdsMime)))
+                {
+                    dropHovered = true;
+                    update();
+                    event->setDropAction(Qt::CopyAction);
+                    event->accept();
+                    return;
+                }
+                event->ignore();
+            }
+
+            void dragMoveEvent(QDragMoveEvent *event) override
+            {
+                if (event->mimeData() && event->mimeData()->hasFormat(QLatin1String(kSoundIdsMime)))
+                {
+                    event->setDropAction(Qt::CopyAction);
+                    event->accept();
+                    return;
+                }
+                event->ignore();
+            }
+
+            void dragLeaveEvent(QDragLeaveEvent *event) override
+            {
+                dropHovered = false;
+                update();
+                QToolButton::dragLeaveEvent(event);
+            }
+
+            void dropEvent(QDropEvent *event) override
+            {
+                dropHovered = false;
+                update();
+                if (event->mimeData() && event->mimeData()->hasFormat(QLatin1String(kSoundIdsMime)) && soundDropFn)
+                {
+                    const auto ids = parseSoundIdsMime(event->mimeData());
+                    if (!ids.empty())
+                    {
+                        soundDropFn(ids);
+                        event->setDropAction(Qt::CopyAction);
+                        event->accept();
+                        return;
+                    }
+                }
+                event->ignore();
+            }
+
+            void paintEvent(QPaintEvent *event) override
+            {
+                QToolButton::paintEvent(event);
+                if (dropHovered)
+                {
+                    QPainter p(this);
+                    p.setRenderHint(QPainter::Antialiasing, true);
+                    QColor hl = palette().color(QPalette::Highlight);
+                    QColor fill = hl;
+                    fill.setAlpha(45);
+                    p.setBrush(fill);
+                    p.setPen(QPen(hl, 2.0));
+                    p.drawRoundedRect(rect().adjusted(1, 1, -2, -2), 4.0, 4.0);
                 }
             }
         };
@@ -1332,7 +1586,8 @@ namespace Soundux::Objects
         tabRow->setContentsMargins(0, 0, 0, 0);
         tabRow->setSpacing(4);
 
-        favoritesBtn = new QToolButton(central);
+        favoritesBtn = new DroppableFavoritesButton(
+            [this](const std::vector<std::uint32_t> &ids) { favoriteSoundsUi(ids, true); }, central);
         favoritesBtn->setText(QObject::tr("Favorites"));
         favoritesBtn->setIcon(QIcon::fromTheme(QStringLiteral("starred")));
         favoritesBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -1340,7 +1595,14 @@ namespace Soundux::Objects
         favoritesBtn->setAutoRaise(true);
         tabRow->addWidget(favoritesBtn);
 
-        tabBar = new QTabBar(central);
+        tabBar = new DroppableTabBar(
+            [this](const std::vector<std::uint32_t> &ids, int tabIndex, bool copyOnly) {
+                transferSoundsToTabUi(ids, static_cast<std::uint32_t>(tabIndex), copyOnly);
+            },
+            [this](const QList<QUrl> &urls, int tabIndex) {
+                handleDroppedUrls(urls, static_cast<std::uint32_t>(tabIndex));
+            },
+            central);
         tabBar->setExpanding(false);
         tabBar->setMovable(true);
         tabBar->setUsesScrollButtons(true);
@@ -1388,7 +1650,7 @@ namespace Soundux::Objects
                                    QObject::tr("Volume"), QStringLiteral("★")});
         listTree->setRootIsDecorated(false);
         listTree->setAlternatingRowColors(true);
-        listTree->setSelectionMode(QAbstractItemView::SingleSelection);
+        listTree->setSelectionMode(QAbstractItemView::ExtendedSelection);
         listTree->setUniformRowHeights(true);
         listTree->setContextMenuPolicy(Qt::CustomContextMenu);
         listTree->header()->setStretchLastSection(false);
@@ -1402,7 +1664,7 @@ namespace Soundux::Objects
 
         // Grid / Launchpad View (ReorderableListWidget)
         gridList = new ReorderableListWidget(canReorderSounds, onSoundsReordered, onViewUrlDrop, viewStack);
-        gridList->setSelectionMode(QAbstractItemView::SingleSelection);
+        gridList->setSelectionMode(QAbstractItemView::ExtendedSelection);
         gridList->setContextMenuPolicy(Qt::CustomContextMenu);
         gridList->setStyleSheet(QStringLiteral(
             "QListWidget { outline: 0; padding: 4px; }"
@@ -1514,6 +1776,15 @@ namespace Soundux::Objects
         localVolSlider->setRange(0, 100);
         localVolSlider->setMinimumWidth(75);
         localVolSlider->setCursor(Qt::PointingHandCursor);
+        localVolSlider->setToolTip(QObject::tr("Local playback volume (middle-click to reset to 100%)"));
+        localVolSlider->installEventFilter(new MiddleClickPlayFilter(
+            [this](const QPoint &) {
+                if (localVolSlider)
+                {
+                    localVolSlider->setValue(100);
+                }
+            },
+            localVolSlider));
         localVolLabel = new QLabel(QStringLiteral("50%"), bottomFrame);
         localVolLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         localVolLabel->setMinimumWidth(36);
@@ -1529,6 +1800,15 @@ namespace Soundux::Objects
         remoteVolSlider->setRange(0, 100);
         remoteVolSlider->setMinimumWidth(75);
         remoteVolSlider->setCursor(Qt::PointingHandCursor);
+        remoteVolSlider->setToolTip(QObject::tr("Remote (call) playback volume (middle-click to reset to 100%)"));
+        remoteVolSlider->installEventFilter(new MiddleClickPlayFilter(
+            [this](const QPoint &) {
+                if (remoteVolSlider)
+                {
+                    remoteVolSlider->setValue(100);
+                }
+            },
+            remoteVolSlider));
         remoteVolLabel = new QLabel(QStringLiteral("100%"), bottomFrame);
         remoteVolLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         remoteVolLabel->setMinimumWidth(36);
@@ -1644,15 +1924,97 @@ namespace Soundux::Objects
             updateMixerStyles();
         });
         QObject::connect(searchEdit, &QLineEdit::returnPressed, mainWindow.get(), [this] {
-            if (listTree->topLevelItemCount() > 0)
+            std::optional<std::uint32_t> firstId;
+            if (viewStack && viewStack->currentIndex() == 1 && gridList && gridList->count() > 0)
             {
-                const auto id = listTree->topLevelItem(0)->data(0, Qt::UserRole).toUInt();
-                if (auto ps = playSound(id))
+                firstId = gridList->item(0)->data(Qt::UserRole).toUInt();
+            }
+            else if (listTree && listTree->topLevelItemCount() > 0)
+            {
+                firstId = listTree->topLevelItem(0)->data(0, Qt::UserRole).toUInt();
+            }
+            if (firstId)
+            {
+                const auto modeOverride = (QApplication::keyboardModifiers() & Qt::ShiftModifier)
+                                              ? std::optional<Enums::PlaybackMode>(Enums::PlaybackMode::LocalOnly)
+                                              : std::nullopt;
+                if (auto ps = playSound(*firstId, modeOverride))
                 {
                     addOrUpdatePlayingRow(*ps);
                 }
             }
         });
+
+        auto *searchDownShortcut =
+            new QShortcut(QKeySequence(Qt::Key_Down), searchEdit, nullptr, nullptr, Qt::WidgetShortcut);
+        QObject::connect(searchDownShortcut, &QShortcut::activated, searchEdit, [this] {
+            if (viewStack && viewStack->currentIndex() == 1 && gridList)
+            {
+                if (!gridList->currentItem() && gridList->count() > 0)
+                {
+                    gridList->setCurrentRow(0);
+                }
+                gridList->setFocus();
+            }
+            else if (listTree)
+            {
+                if (!listTree->currentItem() && listTree->topLevelItemCount() > 0)
+                {
+                    listTree->setCurrentItem(listTree->topLevelItem(0));
+                }
+                listTree->setFocus();
+            }
+        });
+
+        auto *favTabShortcut = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_0), mainWindow.get());
+        QObject::connect(favTabShortcut, &QShortcut::activated, mainWindow.get(), [this] {
+            if (favoritesBtn)
+            {
+                favoritesBtn->click();
+            }
+        });
+        for (int i = 0; i < 9; ++i)
+        {
+            auto *sc = new QShortcut(QKeySequence(Qt::CTRL | (Qt::Key_1 + i)), mainWindow.get());
+            QObject::connect(sc, &QShortcut::activated, mainWindow.get(), [this, i] {
+                if (tabBar && i < tabBar->count())
+                {
+                    if (Globals::gData.isOnFavorites)
+                    {
+                        setIsOnFavorites(false);
+                        favoritesBtn->setChecked(false);
+                        sortModeCombo->setEnabled(true);
+                    }
+                    tabBar->setCurrentIndex(i);
+                    Globals::gSettings.selectedTab = static_cast<std::uint32_t>(i);
+                    syncControlsFromSettings();
+                    rebuildSounds();
+                }
+            });
+        }
+        auto cycleTab = [this](int delta) {
+            if (!tabBar || tabBar->count() <= 1)
+            {
+                return;
+            }
+            if (Globals::gData.isOnFavorites)
+            {
+                setIsOnFavorites(false);
+                favoritesBtn->setChecked(false);
+                sortModeCombo->setEnabled(true);
+            }
+            const int next = (tabBar->currentIndex() + delta + tabBar->count()) % tabBar->count();
+            tabBar->setCurrentIndex(next);
+            Globals::gSettings.selectedTab = static_cast<std::uint32_t>(next);
+            syncControlsFromSettings();
+            rebuildSounds();
+        };
+        auto *nextTabSc = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Tab), mainWindow.get());
+        auto *prevTabSc = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Backtab), mainWindow.get());
+        auto *prevTabScAlt = new QShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Tab), mainWindow.get());
+        QObject::connect(nextTabSc, &QShortcut::activated, mainWindow.get(), [cycleTab] { cycleTab(1); });
+        QObject::connect(prevTabSc, &QShortcut::activated, mainWindow.get(), [cycleTab] { cycleTab(-1); });
+        QObject::connect(prevTabScAlt, &QShortcut::activated, mainWindow.get(), [cycleTab] { cycleTab(-1); });
 
         auto *searchEscShortcut =
             new QShortcut(QKeySequence(Qt::Key_Escape), searchEdit, nullptr, nullptr, Qt::WidgetShortcut);
@@ -1827,9 +2189,19 @@ namespace Soundux::Objects
                                  }
                                  return;
                              }
-                             const auto modeOverride = (QApplication::keyboardModifiers() & Qt::ShiftModifier)
-                                                           ? std::optional<Enums::PlaybackMode>(Enums::PlaybackMode::LocalOnly)
-                                                           : std::nullopt;
+                             const auto mods = QApplication::keyboardModifiers();
+                             if (mods & Qt::ControlModifier)
+                             {
+                                 return;
+                             }
+                             if ((mods & Qt::ShiftModifier) && listTree->selectedItems().size() > 1)
+                             {
+                                 return;
+                             }
+                             const auto modeOverride =
+                                 (mods & (Qt::ShiftModifier | Qt::AltModifier))
+                                     ? std::optional<Enums::PlaybackMode>(Enums::PlaybackMode::LocalOnly)
+                                     : std::nullopt;
                              if (auto ps = playSound(id, modeOverride))
                              {
                                  addOrUpdatePlayingRow(*ps);
@@ -1852,9 +2224,52 @@ namespace Soundux::Objects
         QObject::connect(listTree, &QWidget::customContextMenuRequested, mainWindow.get(), [this](const QPoint &pos) {
             if (auto *item = listTree->itemAt(pos))
             {
+                if (!item->isSelected())
+                {
+                    listTree->clearSelection();
+                    item->setSelected(true);
+                    listTree->setCurrentItem(item);
+                }
                 openSoundContextMenu(item->data(0, Qt::UserRole).toUInt(), listTree->viewport()->mapToGlobal(pos));
             }
         });
+
+        auto attachViewFileShortcuts = [this](QWidget *view) {
+            auto *renameSc = new QShortcut(QKeySequence(Qt::Key_F2), view, nullptr, nullptr, Qt::WidgetShortcut);
+            QObject::connect(renameSc, &QShortcut::activated, view, [this] {
+                const auto ids = selectedSoundIds();
+                if (ids.size() == 1)
+                {
+                    renameSoundUi(ids.front());
+                }
+            });
+            auto *deleteSc = new QShortcut(QKeySequence::Delete, view, nullptr, nullptr, Qt::WidgetShortcut);
+            QObject::connect(deleteSc, &QShortcut::activated, view, [this] {
+                const auto ids = selectedSoundIds();
+                if (!ids.empty())
+                {
+                    deleteSoundsUi(ids);
+                }
+            });
+            auto *copySc = new QShortcut(QKeySequence::Copy, view, nullptr, nullptr, Qt::WidgetShortcut);
+            QObject::connect(copySc, &QShortcut::activated, view, [this] {
+                const auto ids = selectedSoundIds();
+                if (!ids.empty())
+                {
+                    copySoundsToClipboard(ids, false);
+                }
+            });
+            auto *cutSc = new QShortcut(QKeySequence::Cut, view, nullptr, nullptr, Qt::WidgetShortcut);
+            QObject::connect(cutSc, &QShortcut::activated, view, [this] {
+                const auto ids = selectedSoundIds();
+                if (!ids.empty())
+                {
+                    copySoundsToClipboard(ids, true);
+                }
+            });
+            auto *pasteSc = new QShortcut(QKeySequence::Paste, view, nullptr, nullptr, Qt::WidgetShortcut);
+            QObject::connect(pasteSc, &QShortcut::activated, view, [this] { pasteFromClipboard(); });
+        };
 
         auto playSelectedTreeItem = [this] {
             if (auto *item = listTree->currentItem())
@@ -1871,14 +2286,24 @@ namespace Soundux::Objects
                                                 Qt::WidgetShortcut);
         QObject::connect(treeReturnShortcut, &QShortcut::activated, listTree, playSelectedTreeItem);
         QObject::connect(treeEnterShortcut, &QShortcut::activated, listTree, playSelectedTreeItem);
+        attachViewFileShortcuts(listTree);
 
         QObject::connect(gridList, &QListWidget::itemClicked, mainWindow.get(), [this](QListWidgetItem *item) {
             if (!item)
             {
                 return;
             }
+            const auto mods = QApplication::keyboardModifiers();
+            if (mods & Qt::ControlModifier)
+            {
+                return;
+            }
+            if ((mods & Qt::ShiftModifier) && gridList->selectedItems().size() > 1)
+            {
+                return;
+            }
             const auto id = item->data(Qt::UserRole).toUInt();
-            const auto modeOverride = (QApplication::keyboardModifiers() & Qt::ShiftModifier)
+            const auto modeOverride = (mods & (Qt::ShiftModifier | Qt::AltModifier))
                                           ? std::optional<Enums::PlaybackMode>(Enums::PlaybackMode::LocalOnly)
                                           : std::nullopt;
             if (auto ps = playSound(id, modeOverride))
@@ -1915,10 +2340,17 @@ namespace Soundux::Objects
                                                 Qt::WidgetShortcut);
         QObject::connect(gridReturnShortcut, &QShortcut::activated, gridList, playSelectedGridItem);
         QObject::connect(gridEnterShortcut, &QShortcut::activated, gridList, playSelectedGridItem);
+        attachViewFileShortcuts(gridList);
 
         QObject::connect(gridList, &QWidget::customContextMenuRequested, mainWindow.get(), [this](const QPoint &pos) {
             if (auto *item = gridList->itemAt(pos))
             {
+                if (!item->isSelected())
+                {
+                    gridList->clearSelection();
+                    item->setSelected(true);
+                    gridList->setCurrentItem(item);
+                }
                 openSoundContextMenu(item->data(Qt::UserRole).toUInt(), gridList->viewport()->mapToGlobal(pos));
             }
         });

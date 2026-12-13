@@ -2,9 +2,11 @@
 #if defined(SOUNDUX_UI_QT)
 #include "ui_helpers.hpp"
 #include <QApplication>
+#include <QByteArray>
 #include <QColor>
 #include <QIcon>
 #include <QMenu>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -25,6 +27,42 @@
 
 namespace Soundux::Objects::QtWinInternal
 {
+    inline constexpr auto kSoundIdsMime = "application/x-cuewire-sound-ids";
+
+    inline QByteArray encodeSoundIdsMime(const std::vector<std::uint32_t> &ids)
+    {
+        QByteArray data;
+        for (std::size_t i = 0; i < ids.size(); ++i)
+        {
+            if (i > 0)
+            {
+                data.append(',');
+            }
+            data.append(QByteArray::number(ids[i]));
+        }
+        return data;
+    }
+
+    inline std::vector<std::uint32_t> parseSoundIdsMime(const QMimeData *md)
+    {
+        std::vector<std::uint32_t> result;
+        if (!md || !md->hasFormat(QLatin1String(kSoundIdsMime)))
+        {
+            return result;
+        }
+        const auto parts = md->data(QLatin1String(kSoundIdsMime)).split(',');
+        for (const auto &part : parts)
+        {
+            bool ok = false;
+            const auto id = part.trimmed().toUInt(&ok);
+            if (ok && std::find(result.begin(), result.end(), id) == result.end())
+            {
+                result.push_back(id);
+            }
+        }
+        return result;
+    }
+
     inline QString formatMs(std::uint64_t ms)
     {
         const auto secsTotal = ms / 1000;
@@ -175,7 +213,7 @@ namespace Soundux::Objects::QtWinInternal
         {
             tips << QObject::tr("Measured loudness: %1 dB").arg(*sound.loudnessDb, 0, 'f', 1);
         }
-        tips << QObject::tr("Tip: Hold & drag to reorder · Middle-click or Shift+Click to preview");
+        tips << QObject::tr("Tip: Drag to reorder or onto a tab to move (Ctrl+Drag to copy) · Middle-click to preview");
         return tips.join(QLatin1Char('\n'));
     }
 

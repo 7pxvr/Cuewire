@@ -558,6 +558,7 @@ namespace Soundux::Objects
             if (playingSound && remotePlayingSound)
             {
                 groupedSounds->insert({playingSound->id, remotePlayingSound->id});
+                ignoredRemoteIds->insert(remotePlayingSound->id);
                 if (!routeRemoteOutputs(playingSound->id))
                 {
                     return std::nullopt;
@@ -660,6 +661,7 @@ namespace Soundux::Objects
                 if (playingSound && remotePlayingSound)
                 {
                     groupedSounds->insert({playingSound->id, remotePlayingSound->id});
+                    ignoredRemoteIds->insert(remotePlayingSound->id);
                     setPlaybackEffectsActive(*this, true);
                     return *playingSound;
                 }
@@ -801,6 +803,7 @@ namespace Soundux::Objects
         {
             Globals::gAudio.stop(*remoteSoundId);
             groupedSounds->erase(id);
+            ignoredRemoteIds->erase(*remoteSoundId);
         }
 
         if (!hasAnyNonPreviewPlayingSound())
@@ -1458,12 +1461,10 @@ namespace Soundux::Objects
             wasRemote = isGroupedRemoteSound(sound.id);
         }
 
-        std::optional<std::uint32_t> pairedRemoteId;
         {
             auto scoped = groupedSounds.scoped();
             if (auto it = scoped->find(sound.id); it != scoped->end())
             {
-                pairedRemoteId = it->second;
                 scoped->erase(it);
             }
             else if (wasRemote)
@@ -1476,17 +1477,6 @@ namespace Soundux::Objects
                         break;
                     }
                 }
-            }
-        }
-
-        const auto playing = Globals::gAudio.getPlayingSounds();
-        if (pairedRemoteId)
-        {
-            const bool remoteStillPlaying = std::any_of(playing.begin(), playing.end(),
-                                                        [&](const PlayingSound &p) { return p.id == *pairedRemoteId; });
-            if (remoteStillPlaying)
-            {
-                ignoredRemoteIds->insert(*pairedRemoteId);
             }
         }
 
@@ -1732,6 +1722,133 @@ namespace Soundux::Objects
         sound->get().name = newBaseName;
         sound->get().path = newPath.u8string();
         return true;
+    }
+
+    std::optional<std::uint32_t> Window::transferSoundToTab(std::uint32_t soundId, std::uint32_t targetTabId,
+                                                            bool copyOnly)
+    {
+        auto soundOpt = Globals::gData.getSound(soundId);
+        auto targetTab = Globals::gData.getTab(targetTabId);
+        if (!soundOpt || !targetTab)
+        {
+            return std::nullopt;
+        }
+
+        const Sound snapshot = soundOpt->get();
+        std::optional<std::uint32_t> sourceTabId;
+        for (const auto &t : Globals::gData.getTabs())
+        {
+            if (std::any_of(t.sounds.begin(), t.sounds.end(), [&](const Sound &s) { return s.id == soundId; }))
+            {
+                sourceTabId = t.id;
+                break;
+            }
+        }
+
+        if (!copyOnly && sourceTabId && *sourceTabId == targetTabId)
+        {
+            return std::nullopt;
+        }
+
+        const std::filesystem::path srcPath(snapshot.path);
+        const std::filesystem::path destDir(targetTab->path);
+        std::error_code ec;
+        if (!std::filesystem::exists(srcPath, ec) || ec || !std::filesystem::is_directory(destDir, ec) || ec)
+        {
+            return std::nullopt;
+        }
+
+        const std::string stem = srcPath.stem().u8string();
+        const std::string ext = srcPath.extension().u8string();
+        std::filesystem::path destPath = destDir / (stem + ext);
+        for (int n = 2; n < 10000 && std::filesystem::exists(destPath, ec); ++n)
+        {
+            destPath = destDir / (stem + " (" + std::to_string(n) + ")" + ext);
+        }
+
+        ec.clear();
+        if (copyOnly)
+        {
+            std::filesystem::copy_file(srcPath, destPath, ec);
+            if (ec)
+            {
+                Fancy::fancy.logTime().failure()
+                    << "Failed to copy " << srcPath << " to " << destPath << ": " << ec.message() << std::endl;
+                return std::nullopt;
+            }
+        }
+        else
+        {
+            std::filesystem::rename(srcPath, destPath, ec);
+            if (ec)
+            {
+                // Cross-filesystem move fallback: copy then remove original
+                ec.clear();
+                std::filesystem::copy_file(srcPath, destPath, ec);
+                if (ec)
+                {
+                    Fancy::fancy.logTime().failure()
+                        << "Failed to move " << srcPath << " to " << destPath << ": " << ec.message() << std::endl;
+                    return std::nullopt;
+                }
+                std::error_code rmEc;
+                if (!std::filesystem::remove(srcPath, rmEc) || rmEc)
+                {
+                    std::error_code cleanEc;
+                    std::filesystem::remove(destPath, cleanEc);
+                    Fancy::fancy.logTime().failure()
+                        << "Failed to remove source after cross-device move: " << srcPath << std::endl;
+                    return std::nullopt;
+                }
+            }
+        }
+
+        if (!copyOnly && sourceTabId)
+        {
+            refreshTab(*sourceTabId);
+        }
+        refreshTab(targetTabId);
+
+        std::optional<std::uint32_t> newId;
+        if (auto refreshedTarget = Globals::gData.getTab(targetTabId))
+        {
+            const std::string destStr = destPath.u8string();
+            for (const auto &s : refreshedTarget->sounds)
+            {
+                std::error_code eqEc;
+                if (s.path == destStr || std::filesystem::equivalent(s.path, destPath, eqEc))
+                {
+                    newId = s.id;
+                    break;
+                }
+            }
+        }
+
+        if (newId)
+        {
+            if (auto newSound = Globals::gData.getSound(*newId))
+            {
+                newSound->get().localVolume = snapshot.localVolume;
+                newSound->get().remoteVolume = snapshot.remoteVolume;
+                newSound->get().startMs = snapshot.startMs;
+                newSound->get().endMs = snapshot.endMs;
+                newSound->get().loudnessDb = snapshot.loudnessDb;
+                if (!copyOnly)
+                {
+                    newSound->get().hotkeys = snapshot.hotkeys;
+                    if (snapshot.isFavorite)
+                    {
+                        Globals::gData.markFavorite(*newId, true);
+                    }
+                    if (!snapshot.hotkeys.empty())
+                    {
+                        Globals::gHotKeys.refreshWaylandGlobalShortcuts();
+                    }
+                }
+            }
+        }
+
+        return newId;
     }
 
     bool Window::setSoundTrim(std::uint32_t id, std::optional<std::uint64_t> startMs, std::optional<std::uint64_t> endMs)

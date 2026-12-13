@@ -652,6 +652,7 @@ namespace Soundux::Objects
         urlEdit = new QLineEdit(this);
         urlEdit->setPlaceholderText(tr("Paste media URL..."));
         urlEdit->setClearButtonEnabled(true);
+        urlEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         urlEdit->setEnabled(Globals::gYtdl.available());
         fetchButton = new QPushButton(tr("Fetch Info"), this);
         fetchButton->setEnabled(Globals::gYtdl.available());
@@ -661,6 +662,7 @@ namespace Soundux::Objects
 
         mediaInfoGroup = new QGroupBox(tr("Media Info"), this);
         mediaInfoGroup->setVisible(false);
+        mediaInfoGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Minimum);
         auto *infoLayout = new QVBoxLayout(mediaInfoGroup);
         infoLayout->setSpacing(2);
         infoTitleLabel = new QLabel(mediaInfoGroup);
@@ -668,15 +670,19 @@ namespace Soundux::Objects
         itf.setBold(true);
         infoTitleLabel->setFont(itf);
         infoTitleLabel->setWordWrap(true);
+        infoTitleLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         infoMetaLabel = new QLabel(mediaInfoGroup);
         infoMetaLabel->setForegroundRole(QPalette::PlaceholderText);
         infoMetaLabel->setWordWrap(true);
+        infoMetaLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         infoLayout->addWidget(infoTitleLabel);
         infoLayout->addWidget(infoMetaLabel);
         layout->addWidget(mediaInfoGroup);
 
         auto *outputGroup = new QGroupBox(tr("Output"), this);
+        outputGroup->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         auto *outForm = new QFormLayout(outputGroup);
+        outForm->setFieldGrowthPolicy(QFormLayout::ExpandingFieldsGrow);
         outForm->setVerticalSpacing(7);
 
         targetTabCombo = new QComboBox(outputGroup);
@@ -686,6 +692,7 @@ namespace Soundux::Objects
         filenameEdit = new QLineEdit(outputGroup);
         filenameEdit->setPlaceholderText(tr("Leave empty to use video title"));
         filenameEdit->setClearButtonEnabled(true);
+        filenameEdit->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         outForm->addRow(tr("File Name:"), filenameEdit);
 
         auto *rangeRow = new QHBoxLayout();
@@ -716,6 +723,8 @@ namespace Soundux::Objects
 
         statusLabel = new QLabel(this);
         statusLabel->setForegroundRole(QPalette::PlaceholderText);
+        statusLabel->setWordWrap(true);
+        statusLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
         statusLabel->setVisible(false);
         layout->addWidget(statusLabel);
 
@@ -788,6 +797,7 @@ namespace Soundux::Objects
                     {
                         guard->pendingTitle = QString::fromStdString((*info)["title"].get<std::string>());
                         guard->infoTitleLabel->setText(guard->pendingTitle);
+                        guard->infoTitleLabel->setToolTip(guard->pendingTitle);
 
                         QStringList metaParts;
                         if (info->contains("uploader") && (*info)["uploader"].is_string())
@@ -810,7 +820,17 @@ namespace Soundux::Objects
                         if (curName.isEmpty() || curName == guard->lastAutoFilledTitle)
                         {
                             guard->filenameEdit->setText(guard->pendingTitle);
+                            guard->filenameEdit->setCursorPosition(0);
                             guard->lastAutoFilledTitle = guard->pendingTitle;
+                        }
+
+                        if (auto *lay = guard->layout())
+                        {
+                            lay->activate();
+                            const int targetW = std::max(guard->width(), guard->minimumWidth());
+                            const int targetH = lay->hasHeightForWidth() ? lay->totalHeightForWidth(targetW)
+                                                                         : guard->sizeHint().height();
+                            guard->resize(targetW, std::max(targetH, guard->minimumSizeHint().height()));
                         }
                     }
                     else
@@ -952,6 +972,25 @@ namespace Soundux::Objects
     {
         QDialog::showEvent(event);
         refreshTargetTab();
+        if (urlEdit && urlEdit->text().trimmed().isEmpty() && !busy && Globals::gYtdl.available())
+        {
+            if (auto *cb = QApplication::clipboard())
+            {
+                const QString clip = cb->text().trimmed();
+                if (!clip.contains(QLatin1Char('\n')) && !clip.contains(QLatin1Char('\r')) &&
+                    (clip.startsWith(QLatin1String("http://"), Qt::CaseInsensitive) ||
+                     clip.startsWith(QLatin1String("https://"), Qt::CaseInsensitive)))
+                {
+                    const QUrl parsed(clip);
+                    if (parsed.isValid() && !parsed.host().isEmpty())
+                    {
+                        urlEdit->setText(clip);
+                        urlEdit->selectAll();
+                        urlEdit->setFocus();
+                    }
+                }
+            }
+        }
     }
 
     void DownloaderDialog::refreshTargetTab()

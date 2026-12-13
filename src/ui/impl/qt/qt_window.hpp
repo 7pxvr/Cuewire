@@ -168,6 +168,7 @@ namespace Soundux::Objects
         std::atomic<bool> shuttingDown = false;
         std::atomic<bool> durationProbeRunning = false;
         bool userDeselectedAllOutputs = false;
+        bool clipboardCut = false;
         int fakeArgc = 1;
         char fakeArg0[16] = "soundux";
         char *fakeArgv[2] = {fakeArg0, nullptr};
@@ -190,7 +191,17 @@ namespace Soundux::Objects
         void syncTabFolderWatcher();
         void syncControlsFromSettings();
         void handleAddTabResult(const std::vector<Tab> &addedTabs);
-        void handleDroppedUrls(const QList<QUrl> &urls);
+        void handleDroppedUrls(const QList<QUrl> &urls, std::optional<std::uint32_t> explicitTargetTabId = std::nullopt);
+        std::vector<std::uint32_t> selectedSoundIds() const;
+        void transferSoundsToTabUi(const std::vector<std::uint32_t> &soundIds, std::uint32_t targetTabId,
+                                   bool copyOnly);
+        void duplicateSoundsUi(const std::vector<std::uint32_t> &soundIds);
+        void renameSoundUi(std::uint32_t soundId);
+        void deleteSoundsUi(const std::vector<std::uint32_t> &soundIds);
+        void favoriteSoundsUi(const std::vector<std::uint32_t> &soundIds, bool favorite);
+        void copySoundsToClipboard(const std::vector<std::uint32_t> &soundIds, bool cut);
+        void pasteFromClipboard();
+        void locateSoundInUi(std::uint32_t soundId);
         void updateSoundPlayingIndicators();
         void openSoundContextMenu(std::uint32_t soundId, const QPoint &globalPos);
         void addOrUpdatePlayingRow(const PlayingSound &sound);

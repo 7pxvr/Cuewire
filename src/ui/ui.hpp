@@ -108,6 +108,8 @@ namespace Soundux
             virtual std::optional<Sound> setCustomLocalVolume(const std::uint32_t &, const std::optional<int> &);
             virtual std::optional<Sound> setCustomRemoteVolume(const std::uint32_t &, const std::optional<int> &);
             virtual bool renameSound(std::uint32_t id, const std::string &newBaseName);
+            virtual std::optional<std::uint32_t> transferSoundToTab(std::uint32_t soundId, std::uint32_t targetTabId,
+                                                                    bool copyOnly);
             virtual bool setSoundTrim(std::uint32_t id, std::optional<std::uint64_t> startMs,
                                       std::optional<std::uint64_t> endMs);
 

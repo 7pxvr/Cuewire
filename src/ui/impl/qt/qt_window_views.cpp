@@ -10,6 +10,7 @@
 #include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
+#include <QClipboard>
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
@@ -539,7 +540,7 @@ namespace Soundux::Objects
         rebuildSounds();
     }
 
-    void QtWindow::handleDroppedUrls(const QList<QUrl> &urls)
+    void QtWindow::handleDroppedUrls(const QList<QUrl> &urls, std::optional<std::uint32_t> explicitTargetTabId)
     {
         std::vector<Tab> addedTabs;
         std::vector<std::filesystem::path> audioFiles;
@@ -579,9 +580,15 @@ namespace Soundux::Objects
 
         if (!audioFiles.empty() || !convertibleFiles.empty())
         {
-            auto targetTab = Globals::gData.isOnFavorites
-                                 ? std::optional<Tab>{}
-                                 : Globals::gData.getTab(Globals::gSettings.selectedTab);
+            std::optional<Tab> targetTab;
+            if (explicitTargetTabId)
+            {
+                targetTab = Globals::gData.getTab(*explicitTargetTabId);
+            }
+            else if (!Globals::gData.isOnFavorites)
+            {
+                targetTab = Globals::gData.getTab(Globals::gSettings.selectedTab);
+            }
             if (!targetTab)
             {
                 showStatusMessage(QObject::tr("Add or select a folder tab first before dropping audio files"), true);
@@ -592,9 +599,10 @@ namespace Soundux::Objects
             const std::filesystem::path destDir(targetTab->path);
             for (const auto &file : audioFiles)
             {
-                if (std::filesystem::copy_file(file, destDir / file.filename(),
-                                               std::filesystem::copy_options::skip_existing, ec) &&
-                    !ec)
+                const auto destPath =
+                    QtUi::makeUniqueOutputPath(destDir, file.stem().u8string(), file.extension().u8string());
+                ec.clear();
+                if (std::filesystem::copy_file(file, destPath, ec) && !ec)
                 {
                     ++copiedCount;
                 }
@@ -604,12 +612,12 @@ namespace Soundux::Objects
             {
                 refreshTabById(targetTab->id);
                 showStatusMessage(
-                    QObject::tr("Added %1 sound(s) to %2").arg(copiedCount).arg(QString::fromStdString(targetTab->name)),
+                    QObject::tr("Copied %1 sound(s) to %2").arg(copiedCount).arg(QString::fromStdString(targetTab->name)),
                     false);
             }
             else if (convertibleFiles.empty())
             {
-                showStatusMessage(QObject::tr("Dropped audio file(s) already exist or could not be copied"), true);
+                showStatusMessage(QObject::tr("Dropped audio file(s) could not be copied"), true);
             }
 
             if (!convertibleFiles.empty())
@@ -830,7 +838,115 @@ namespace Soundux::Objects
         }
     }
 
-    void QtWindow::openSoundContextMenu(std::uint32_t soundId, const QPoint &globalPos)
+    std::vector<std::uint32_t> QtWindow::selectedSoundIds() const
+    {
+        std::vector<std::uint32_t> ids;
+        if (!viewStack)
+        {
+            return ids;
+        }
+        if (viewStack->currentIndex() == 0 && listTree)
+        {
+            for (QTreeWidgetItem *item : listTree->selectedItems())
+            {
+                if (item)
+                {
+                    const auto id = item->data(0, Qt::UserRole).toUInt();
+                    if (std::find(ids.begin(), ids.end(), id) == ids.end())
+                    {
+                        ids.push_back(id);
+                    }
+                }
+            }
+        }
+        else if (viewStack->currentIndex() == 1 && gridList)
+        {
+            for (QListWidgetItem *item : gridList->selectedItems())
+            {
+                if (item)
+                {
+                    const auto id = item->data(Qt::UserRole).toUInt();
+                    if (std::find(ids.begin(), ids.end(), id) == ids.end())
+                    {
+                        ids.push_back(id);
+                    }
+                }
+            }
+        }
+        return ids;
+    }
+
+    void QtWindow::transferSoundsToTabUi(const std::vector<std::uint32_t> &soundIds, std::uint32_t targetTabId,
+                                         bool copyOnly)
+    {
+        auto targetTab = Globals::gData.getTab(targetTabId);
+        if (!targetTab || soundIds.empty())
+        {
+            return;
+        }
+        const QString targetName = QString::fromStdString(targetTab->name);
+        std::size_t okCount = 0;
+        for (const auto id : soundIds)
+        {
+            if (transferSoundToTab(id, targetTabId, copyOnly))
+            {
+                ++okCount;
+            }
+        }
+        if (okCount > 0)
+        {
+            rebuildTabs();
+            rebuildSounds();
+            showStatusMessage(
+                copyOnly ? QObject::tr("Copied %1 sound(s) to %2").arg(okCount).arg(targetName)
+                         : QObject::tr("Moved %1 sound(s) to %2").arg(okCount).arg(targetName),
+                false);
+        }
+        else
+        {
+            showStatusMessage(
+                copyOnly ? QObject::tr("Could not copy sound(s) to %1").arg(targetName)
+                         : QObject::tr("Sound(s) already in %1 or could not be moved").arg(targetName),
+                true);
+        }
+    }
+
+    void QtWindow::duplicateSoundsUi(const std::vector<std::uint32_t> &soundIds)
+    {
+        if (soundIds.empty())
+        {
+            return;
+        }
+        std::size_t okCount = 0;
+        for (const auto id : soundIds)
+        {
+            std::optional<std::uint32_t> owningTabId;
+            for (const auto &t : Globals::gData.getTabs())
+            {
+                if (std::any_of(t.sounds.begin(), t.sounds.end(), [&](const Sound &s) { return s.id == id; }))
+                {
+                    owningTabId = t.id;
+                    break;
+                }
+            }
+            if (owningTabId && transferSoundToTab(id, *owningTabId, true))
+            {
+                ++okCount;
+            }
+        }
+        if (okCount > 0)
+        {
+            rebuildTabs();
+            rebuildSounds();
+            showStatusMessage(QObject::tr("Duplicated %1 sound(s)").arg(okCount), false);
+        }
+        else
+        {
+            showStatusMessage(QObject::tr("Failed to duplicate sound(s)"), true);
+        }
+    }
+
+    void QtWindow::renameSoundUi(std::uint32_t soundId)
     {
         auto soundOpt = Globals::gData.getSound(soundId);
         if (!soundOpt)
@@ -838,8 +954,343 @@ namespace Soundux::Objects
             return;
         }
         const Sound sound = soundOpt->get();
+        bool ok = false;
+        const QString nextName =
+            QInputDialog::getText(mainWindow.get(), QObject::tr("Rename Sound"), QObject::tr("New file name:"),
+                                  QLineEdit::Normal, QString::fromStdString(sound.name), &ok)
+                .trimmed();
+        if (ok && !nextName.isEmpty() && nextName.toStdString() != sound.name)
+        {
+            if (renameSound(sound.id, nextName.toStdString()))
+            {
+                rebuildSounds();
+                showStatusMessage(QObject::tr("Renamed to \"%1\"").arg(nextName), false);
+            }
+            else
+            {
+                showStatusMessage(QObject::tr("Failed to rename sound (file may already exist or name is invalid)"),
+                                  true);
+            }
+        }
+    }
 
+    void QtWindow::deleteSoundsUi(const std::vector<std::uint32_t> &soundIds)
+    {
+        if (soundIds.empty())
+        {
+            return;
+        }
+        QString question;
+        if (soundIds.size() == 1)
+        {
+            auto sOpt = Globals::gData.getSound(soundIds.front());
+            if (!sOpt)
+            {
+                return;
+            }
+            const QString name = QString::fromStdString(sOpt->get().name);
+            question = Globals::gSettings.deleteToTrash
+                           ? QObject::tr("Move \"%1\" to Trash?").arg(name)
+                           : QObject::tr("Permanently delete \"%1\"? This cannot be undone.").arg(name);
+        }
+        else
+        {
+            question = Globals::gSettings.deleteToTrash
+                           ? QObject::tr("Move %1 selected files to Trash?").arg(soundIds.size())
+                           : QObject::tr("Permanently delete %1 selected files? This cannot be undone.")
+                                 .arg(soundIds.size());
+        }
+
+        if (QMessageBox::question(mainWindow.get(), QObject::tr("Delete Sound"), question) != QMessageBox::Yes)
+        {
+            return;
+        }
+
+        std::set<std::uint32_t> affectedTabs;
+        std::size_t deletedCount = 0;
+        for (const auto id : soundIds)
+        {
+            for (const auto &t : Globals::gData.getTabs())
+            {
+                if (std::any_of(t.sounds.begin(), t.sounds.end(), [&](const Sound &s) { return s.id == id; }))
+                {
+                    affectedTabs.insert(t.id);
+                    break;
+                }
+            }
+            if (deleteSound(id))
+            {
+                ++deletedCount;
+            }
+        }
+
+        if (deletedCount > 0)
+        {
+            if (!affectedTabs.empty())
+            {
+                for (const auto tabId : affectedTabs)
+                {
+                    refreshTab(tabId);
+                }
+            }
+            else
+            {
+                for (const auto &t : Globals::gData.getTabs())
+                {
+                    refreshTab(t.id);
+                }
+            }
+            rebuildTabs();
+            rebuildSounds();
+            showStatusMessage(QObject::tr("Deleted %1 sound(s)").arg(deletedCount), false);
+        }
+    }
+
+    void QtWindow::favoriteSoundsUi(const std::vector<std::uint32_t> &soundIds, bool favorite)
+    {
+        if (soundIds.empty())
+        {
+            return;
+        }
+        std::size_t changed = 0;
+        for (const auto id : soundIds)
+        {
+            if (auto sOpt = Globals::gData.getSound(id))
+            {
+                if (sOpt->get().isFavorite != favorite)
+                {
+                    Globals::gData.markFavorite(id, favorite);
+                    ++changed;
+                }
+            }
+        }
+        if (changed > 0)
+        {
+            rebuildSounds();
+            showStatusMessage(favorite ? QObject::tr("Added %1 sound(s) to Favorites").arg(changed)
+                                       : QObject::tr("Removed %1 sound(s) from Favorites").arg(changed),
+                              false);
+        }
+    }
+
+    void QtWindow::copySoundsToClipboard(const std::vector<std::uint32_t> &soundIds, bool cut)
+    {
+        if (soundIds.empty())
+        {
+            return;
+        }
+        auto *cb = QApplication::clipboard();
+        if (!cb)
+        {
+            return;
+        }
+        auto *md = new QMimeData();
+        md->setData(QLatin1String(kSoundIdsMime), encodeSoundIdsMime(soundIds));
+        QList<QUrl> urls;
+        for (const auto id : soundIds)
+        {
+            if (auto sOpt = Globals::gData.getSound(id))
+            {
+                urls.append(QUrl::fromLocalFile(QString::fromStdString(sOpt->get().path)));
+            }
+        }
+        if (!urls.isEmpty())
+        {
+            md->setUrls(urls);
+        }
+        clipboardCut = cut;
+        cb->setMimeData(md);
+        showStatusMessage(
+            cut ? QObject::tr("Cut %1 sound(s)").arg(soundIds.size())
+                : QObject::tr("Copied %1 sound(s)").arg(soundIds.size()),
+            false);
+    }
+
+    void QtWindow::pasteFromClipboard()
+    {
+        auto *cb = QApplication::clipboard();
+        if (!cb)
+        {
+            return;
+        }
+        const QMimeData *md = cb->mimeData();
+        if (!md)
+        {
+            return;
+        }
+        if (Globals::gData.isOnFavorites)
+        {
+            showStatusMessage(QObject::tr("Select a folder tab first before pasting sounds"), true);
+            return;
+        }
+        auto targetTab = Globals::gData.getTab(Globals::gSettings.selectedTab);
+        if (!targetTab)
+        {
+            showStatusMessage(QObject::tr("Add or select a folder tab first before pasting sounds"), true);
+            return;
+        }
+
+        if (md->hasFormat(QLatin1String(kSoundIdsMime)))
+        {
+            const auto ids = parseSoundIdsMime(md);
+            if (!ids.empty())
+            {
+                const bool isCut = clipboardCut;
+                clipboardCut = false;
+                transferSoundsToTabUi(ids, targetTab->id, !isCut);
+                if (isCut)
+                {
+                    cb->clear();
+                }
+                return;
+            }
+        }
+        if (md->hasUrls() && hasDroppableAudioUrl(md->urls()))
+        {
+            handleDroppedUrls(md->urls(), targetTab->id);
+        }
+    }
+
+    void QtWindow::locateSoundInUi(std::uint32_t soundId)
+    {
+        std::optional<std::uint32_t> targetTabIdx;
+        const auto tabs = Globals::gData.getTabs();
+        for (std::size_t i = 0; i < tabs.size(); ++i)
+        {
+            if (std::any_of(tabs[i].sounds.begin(), tabs[i].sounds.end(),
+                            [&](const Sound &s) { return s.id == soundId; }))
+            {
+                targetTabIdx = static_cast<std::uint32_t>(i);
+                break;
+            }
+        }
+        if (!targetTabIdx)
+        {
+            return;
+        }
+
+        if (searchEdit && !searchEdit->text().isEmpty())
+        {
+            const bool oldBlock = searchEdit->blockSignals(true);
+            searchEdit->clear();
+            searchEdit->blockSignals(oldBlock);
+        }
+
+        if (Globals::gData.isOnFavorites)
+        {
+            setIsOnFavorites(false);
+            if (favoritesBtn)
+            {
+                favoritesBtn->setChecked(false);
+            }
+            if (sortModeCombo)
+            {
+                sortModeCombo->setEnabled(true);
+            }
+        }
+
+        if (Globals::gSettings.selectedTab != *targetTabIdx)
+        {
+            Globals::gSettings.selectedTab = *targetTabIdx;
+            if (tabBar && static_cast<int>(*targetTabIdx) < tabBar->count())
+            {
+                const bool oldBlock = tabBar->blockSignals(true);
+                tabBar->setCurrentIndex(static_cast<int>(*targetTabIdx));
+                tabBar->blockSignals(oldBlock);
+            }
+            syncControlsFromSettings();
+        }
+
+        rebuildSounds();
+
+        if (viewStack && viewStack->currentIndex() == 1 && gridList)
+        {
+            for (int i = 0; i < gridList->count(); ++i)
+            {
+                if (auto *item = gridList->item(i); item && item->data(Qt::UserRole).toUInt() == soundId)
+                {
+                    gridList->clearSelection();
+                    gridList->setCurrentItem(item);
+                    item->setSelected(true);
+                    gridList->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+                    gridList->setFocus();
+                    break;
+                }
+            }
+        }
+        else if (listTree)
+        {
+            for (int i = 0; i < listTree->topLevelItemCount(); ++i)
+            {
+                if (auto *item = listTree->topLevelItem(i); item && item->data(0, Qt::UserRole).toUInt() == soundId)
+                {
+                    listTree->clearSelection();
+                    listTree->setCurrentItem(item);
+                    item->setSelected(true);
+                    listTree->scrollToItem(item, QAbstractItemView::PositionAtCenter);
+                    listTree->setFocus();
+                    break;
+                }
+            }
+        }
+    }
+
+    void QtWindow::openSoundContextMenu(std::uint32_t soundId, const QPoint &globalPos)
+    {
+        auto ids = selectedSoundIds();
+        if (ids.empty() || std::find(ids.begin(), ids.end(), soundId) == ids.end())
+        {
+            ids = {soundId};
+        }
+
+        const auto allTabs = Globals::gData.getTabs();
         QMenu menu(mainWindow.get());
+
+        if (ids.size() > 1)
+        {
+            const auto count = ids.size();
+            if (!allTabs.empty())
+            {
+                auto *moveMenu = menu.addMenu(QObject::tr("Move %1 Sounds to Tab").arg(count));
+                auto *copyMenu = menu.addMenu(QObject::tr("Copy %1 Sounds to Tab").arg(count));
+                for (const auto &t : allTabs)
+                {
+                    const QString tName = QString::fromStdString(t.name);
+                    moveMenu->addAction(tName, [this, ids, tid = t.id] { transferSoundsToTabUi(ids, tid, false); });
+                    copyMenu->addAction(tName, [this, ids, tid = t.id] { transferSoundsToTabUi(ids, tid, true); });
+                }
+                menu.addSeparator();
+            }
+
+            menu.addAction(QIcon::fromTheme(QStringLiteral("starred")),
+                           QObject::tr("Add %1 to Favorites").arg(count),
+                           [this, ids] { favoriteSoundsUi(ids, true); });
+            menu.addAction(QObject::tr("Remove %1 from Favorites").arg(count),
+                           [this, ids] { favoriteSoundsUi(ids, false); });
+            menu.addSeparator();
+            menu.addAction(QObject::tr("Duplicate %1 Sounds").arg(count), [this, ids] { duplicateSoundsUi(ids); });
+            menu.addAction(themeOrStandardIcon(QStringLiteral("edit-delete"), QStyle::SP_TrashIcon, mainWindow.get()),
+                           QObject::tr("Delete %1 Files...").arg(count), [this, ids] { deleteSoundsUi(ids); });
+            menu.exec(globalPos);
+            return;
+        }
+
+        auto soundOpt = Globals::gData.getSound(soundId);
+        if (!soundOpt)
+        {
+            return;
+        }
+        const Sound sound = soundOpt->get();
+        std::optional<std::uint32_t> owningTabId;
+        for (const auto &t : allTabs)
+        {
+            if (std::any_of(t.sounds.begin(), t.sounds.end(), [&](const Sound &s) { return s.id == soundId; }))
+            {
+                owningTabId = t.id;
+                break;
+            }
+        }
+
         menu.addAction(themeOrStandardIcon(QStringLiteral("media-playback-start"), QStyle::SP_MediaPlay, mainWindow.get()),
                        QObject::tr("Play"), [this, soundId] {
                            if (auto ps = playSound(soundId))
@@ -878,26 +1329,28 @@ namespace Soundux::Objects
         });
         menu.addAction(QObject::tr("Trim / Clip Editor..."), [this, sound] { openTrimDialog(sound); });
         menu.addSeparator();
-        menu.addAction(QObject::tr("Rename..."), [this, sound] {
-            bool ok = false;
-            const QString nextName =
-                QInputDialog::getText(mainWindow.get(), QObject::tr("Rename Sound"), QObject::tr("New file name:"),
-                                      QLineEdit::Normal, QString::fromStdString(sound.name), &ok)
-                    .trimmed();
-            if (ok && !nextName.isEmpty() && nextName.toStdString() != sound.name)
+
+        if (allTabs.size() > 1)
+        {
+            auto *moveMenu = menu.addMenu(QObject::tr("Move to Tab"));
+            auto *copyMenu = menu.addMenu(QObject::tr("Copy to Tab"));
+            for (const auto &t : allTabs)
             {
-                if (renameSound(sound.id, nextName.toStdString()))
+                if (owningTabId && t.id == *owningTabId)
                 {
-                    rebuildSounds();
-                    showStatusMessage(QObject::tr("Renamed to \"%1\"").arg(nextName), false);
+                    continue;
                 }
-                else
-                {
-                    showStatusMessage(QObject::tr("Failed to rename sound (file may already exist or name is invalid)"),
-                                      true);
-                }
+                const QString tName = QString::fromStdString(t.name);
+                moveMenu->addAction(tName, [this, soundId, tid = t.id] {
+                    transferSoundsToTabUi({soundId}, tid, false);
+                });
+                copyMenu->addAction(tName, [this, soundId, tid = t.id] {
+                    transferSoundsToTabUi({soundId}, tid, true);
+                });
             }
-        });
+        }
+        menu.addAction(QObject::tr("Duplicate"), [this, soundId] { duplicateSoundsUi({soundId}); });
+        menu.addAction(QObject::tr("Rename..."), [this, soundId] { renameSoundUi(soundId); });
         menu.addAction(themeOrStandardIcon(QStringLiteral("document-open-folder"), QStyle::SP_DirOpenIcon,
                                            mainWindow.get()),
                        QObject::tr("Show in Folder"), [sound] {
@@ -907,46 +1360,7 @@ namespace Soundux::Objects
                        });
         menu.addSeparator();
         menu.addAction(themeOrStandardIcon(QStringLiteral("edit-delete"), QStyle::SP_TrashIcon, mainWindow.get()),
-                       QObject::tr("Delete File..."), [this, sound] {
-                           const auto question =
-                               Globals::gSettings.deleteToTrash
-                                   ? QObject::tr("Move \"%1\" to Trash?").arg(QString::fromStdString(sound.name))
-                                   : QObject::tr("Permanently delete \"%1\"? This cannot be undone.")
-                                         .arg(QString::fromStdString(sound.name));
-                           if (QMessageBox::question(mainWindow.get(), QObject::tr("Delete Sound"), question) ==
-                               QMessageBox::Yes)
-                           {
-                               std::optional<std::uint32_t> owningTabId;
-                               for (const auto &t : Globals::gData.getTabs())
-                               {
-                                   const bool foundInTab = std::any_of(t.sounds.begin(), t.sounds.end(),
-                                                                       [&](const Sound &s) { return s.id == sound.id; });
-                                   if (foundInTab)
-                                   {
-                                       owningTabId = t.id;
-                                       break;
-                                   }
-                               }
-                               if (deleteSound(sound.id))
-                               {
-                                   if (owningTabId)
-                                   {
-                                       refreshTabById(*owningTabId);
-                                   }
-                                   else
-                                   {
-                                       for (const auto &t : Globals::gData.getTabs())
-                                       {
-                                           refreshTab(t.id);
-                                       }
-                                       rebuildTabs();
-                                       rebuildSounds();
-                                   }
-                                   showStatusMessage(QObject::tr("Deleted \"%1\"").arg(QString::fromStdString(sound.name)),
-                                                     false);
-                               }
-                           }
-                       });
+                       QObject::tr("Delete File..."), [this, soundId] { deleteSoundsUi({soundId}); });
 
         menu.exec(globalPos);
     }

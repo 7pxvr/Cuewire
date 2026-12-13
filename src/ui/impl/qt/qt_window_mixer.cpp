@@ -556,7 +556,33 @@ namespace Soundux::Objects
         row.nameLabel = new QLabel(row.container->fontMetrics().elidedText(rowTitle, Qt::ElideRight, 232), row.container);
         row.nameLabel->setMinimumWidth(140);
         row.nameLabel->setMaximumWidth(240);
-        row.nameLabel->setToolTip(rowTitle);
+        row.nameLabel->setCursor(Qt::PointingHandCursor);
+        row.nameLabel->setToolTip(rowTitle + QLatin1Char('\n') + QObject::tr("Click to locate in soundboard"));
+
+        class ClickLocateFilter : public QObject
+        {
+            std::function<void()> fn;
+
+          public:
+            ClickLocateFilter(std::function<void()> f, QObject *parent) : QObject(parent), fn(std::move(f)) {}
+
+          protected:
+            bool eventFilter(QObject *, QEvent *event) override
+            {
+                if (event->type() == QEvent::MouseButtonRelease)
+                {
+                    auto *me = static_cast<QMouseEvent *>(event);
+                    if (me->button() == Qt::LeftButton && fn)
+                    {
+                        fn();
+                        return true;
+                    }
+                }
+                return false;
+            }
+        };
+        row.nameLabel->installEventFilter(
+            new ClickLocateFilter([this, sid = sound.sound.id] { locateSoundInUi(sid); }, row.nameLabel));
 
         row.seekSlider = new VolumeSlider(Qt::Horizontal, row.container);
         row.seekSlider->setRange(0, static_cast<int>(std::max<std::uint64_t>(1, sound.lengthInMs)));
