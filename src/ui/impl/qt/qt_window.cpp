@@ -577,11 +577,35 @@ namespace Soundux::Objects
 
                     const QPoint pos = event->position().toPoint();
                     int insertIdx = count() - 1;
-                    if (QListWidgetItem *target = itemAt(pos))
+                    QListWidgetItem *target = itemAt(pos);
+                    if (!target && count() > 0)
+                    {
+                        int bestDist = std::numeric_limits<int>::max();
+                        for (int i = 0; i < count(); ++i)
+                        {
+                            QListWidgetItem *cand = item(i);
+                            const QRect r = visualItemRect(cand);
+                            if (!r.isValid())
+                            {
+                                continue;
+                            }
+                            const int dx = std::max({r.left() - pos.x(), 0, pos.x() - r.right()});
+                            const int dy = std::max({r.top() - pos.y(), 0, pos.y() - r.bottom()});
+                            const int dist = dy * 4 + dx;
+                            if (dist < bestDist)
+                            {
+                                bestDist = dist;
+                                target = cand;
+                            }
+                        }
+                    }
+                    if (target)
                     {
                         const int targetRow = row(target);
                         const QRect itemRect = visualItemRect(target);
-                        const bool dropAfter = pos.x() > itemRect.center().x();
+                        const bool dropAfter =
+                            (pos.y() > itemRect.bottom()) ||
+                            (pos.y() >= itemRect.top() && pos.x() > itemRect.center().x());
                         insertIdx = targetRow + (dropAfter ? 1 : 0);
                         if (fromRow < insertIdx)
                         {
@@ -1087,8 +1111,8 @@ namespace Soundux::Objects
                 // Return false to minimize to tray instead of quitting
                 return !(trayAvailable && Globals::gSettings.minimizeToTray);
             },
-            [](int w, int h) {
-                if (w >= 400 && h >= 300)
+            [this](int w, int h) {
+                if (mainWindow && !mainWindow->isMaximized() && !mainWindow->isFullScreen() && w >= 400 && h >= 300)
                 {
                     Globals::gData.width = w;
                     Globals::gData.height = h;
@@ -1654,6 +1678,12 @@ namespace Soundux::Objects
         });
 
         QObject::connect(favoritesBtn, &QToolButton::clicked, mainWindow.get(), [this] {
+            if (searchAllTabsBtn && searchAllTabsBtn->isChecked() && searchEdit && !searchEdit->text().isEmpty())
+            {
+                const bool oldBlock = searchEdit->blockSignals(true);
+                searchEdit->clear();
+                searchEdit->blockSignals(oldBlock);
+            }
             setIsOnFavorites(true);
             favoritesBtn->setChecked(true);
             sortModeCombo->setEnabled(false);
@@ -1665,20 +1695,29 @@ namespace Soundux::Objects
             {
                 return;
             }
+            if (searchAllTabsBtn && searchAllTabsBtn->isChecked() && searchEdit && !searchEdit->text().isEmpty())
+            {
+                const bool oldBlock = searchEdit->blockSignals(true);
+                searchEdit->clear();
+                searchEdit->blockSignals(oldBlock);
+            }
             setIsOnFavorites(false);
             favoritesBtn->setChecked(false);
             sortModeCombo->setEnabled(true);
             if (Globals::gSettings.selectedTab != static_cast<std::uint32_t>(idx))
             {
-                auto next = Globals::gSettings;
-                next.selectedTab = static_cast<std::uint32_t>(idx);
-                applySettingsFromUi(next);
+                Globals::gSettings.selectedTab = static_cast<std::uint32_t>(idx);
                 syncControlsFromSettings();
             }
             rebuildSounds();
         };
 
-        QObject::connect(tabBar, &QTabBar::tabBarClicked, mainWindow.get(), activateTabIndex);
+        QObject::connect(tabBar, &QTabBar::tabBarClicked, mainWindow.get(), [this, activateTabIndex](int idx) {
+            if (idx >= 0 && (Globals::gData.isOnFavorites || idx == tabBar->currentIndex()))
+            {
+                activateTabIndex(idx);
+            }
+        });
         QObject::connect(tabBar, &QTabBar::currentChanged, mainWindow.get(), activateTabIndex);
 
         QObject::connect(tabBar, &QTabBar::tabMoved, mainWindow.get(), [this](int from, int to) {
@@ -1951,13 +1990,20 @@ namespace Soundux::Objects
             {
                 return;
             }
-            if (mainWindow->isVisible())
+            if (mainWindow->isVisible() && !mainWindow->isMinimized())
             {
                 mainWindow->hide();
             }
             else
             {
-                mainWindow->show();
+                if (mainWindow->isMinimized())
+                {
+                    mainWindow->showNormal();
+                }
+                else
+                {
+                    mainWindow->show();
+                }
                 mainWindow->raise();
                 mainWindow->activateWindow();
             }
@@ -1992,12 +2038,16 @@ namespace Soundux::Objects
         trayIcon->setContextMenu(trayMenu);
         QObject::connect(trayIcon, &QSystemTrayIcon::activated, mainWindow.get(),
                          [this](QSystemTrayIcon::ActivationReason reason) {
-                             if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
+                             if (reason == QSystemTrayIcon::Trigger)
                              {
                                  if (trayShowHideAction)
                                  {
                                      trayShowHideAction->trigger();
                                  }
+                             }
+                             else if (reason == QSystemTrayIcon::DoubleClick)
+                             {
+                                 show();
                              }
                          });
 
@@ -2082,6 +2132,13 @@ namespace Soundux::Objects
         }
         const auto oldTheme = Globals::gSettings.theme;
         const auto oldViewMode = Globals::gSettings.viewMode;
+        const bool routingChanged =
+            (next.audioBackend != Globals::gSettings.audioBackend ||
+             next.useAsDefaultDevice != Globals::gSettings.useAsDefaultDevice ||
+             next.allowMultipleOutputs != Globals::gSettings.allowMultipleOutputs ||
+             next.autoRefreshAudioDevices != Globals::gSettings.autoRefreshAudioDevices ||
+             next.rememberApplications != Globals::gSettings.rememberApplications ||
+             next.outputs != Globals::gSettings.outputs);
         changeSettings(next);
         if (Globals::gSettings.theme != oldTheme)
         {
@@ -2096,7 +2153,10 @@ namespace Soundux::Objects
         {
             settingsDialog->refreshValues();
         }
-        refreshAudioApps(true);
+        if (routingChanged)
+        {
+            refreshAudioApps(true);
+        }
     }
 
     void QtWindow::refreshTabById(std::uint32_t tabId)
@@ -2147,9 +2207,9 @@ namespace Soundux::Objects
     }
 
     std::optional<std::vector<int>> QtWindow::promptHotkey(const QString &label, const std::vector<int> &currentKeys,
-                                                           QWidget *parent)
+                                                           QWidget *parent, std::optional<std::uint32_t> targetSoundId)
     {
-        HotkeyDialog dlg(label, currentKeys, parent ? parent : mainWindow.get());
+        HotkeyDialog dlg(label, currentKeys, parent ? parent : mainWindow.get(), targetSoundId);
         activeHotkeyDialog = &dlg;
         const int res = dlg.exec();
         activeHotkeyDialog = nullptr;
@@ -2166,7 +2226,14 @@ namespace Soundux::Objects
     {
         if (mainWindow)
         {
-            mainWindow->show();
+            if (mainWindow->isMinimized())
+            {
+                mainWindow->showNormal();
+            }
+            else
+            {
+                mainWindow->show();
+            }
             mainWindow->raise();
             mainWindow->activateWindow();
         }

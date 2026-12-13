@@ -43,6 +43,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QResizeEvent>
+#include <QScrollBar>
 #include <QShortcut>
 #include <QSlider>
 #include <QSocketNotifier>
@@ -176,6 +177,42 @@ namespace Soundux::Objects
         const auto query = searchEdit ? searchEdit->text().trimmed().toLower() : QString();
         const bool searchAll = !searchAllTabsBtn || searchAllTabsBtn->isChecked();
 
+        const QString viewContextKey =
+            QStringLiteral("%1|%2|%3|%4")
+                .arg(Globals::gData.isOnFavorites ? 1 : 0)
+                .arg(Globals::gSettings.selectedTab)
+                .arg(searchAll ? 1 : 0)
+                .arg(query);
+        static QString lastViewContextKey;
+        const bool sameContext = (viewContextKey == lastViewContextKey);
+        lastViewContextKey = viewContextKey;
+
+        std::optional<std::uint32_t> prevSelectedId;
+        int prevListScroll = 0;
+        int prevGridScroll = 0;
+        if (sameContext)
+        {
+            if (listTree)
+            {
+                prevListScroll = listTree->verticalScrollBar() ? listTree->verticalScrollBar()->value() : 0;
+                if (auto *cur = listTree->currentItem())
+                {
+                    prevSelectedId = cur->data(0, Qt::UserRole).toUInt();
+                }
+            }
+            if (gridList)
+            {
+                prevGridScroll = gridList->verticalScrollBar() ? gridList->verticalScrollBar()->value() : 0;
+                if (!prevSelectedId)
+                {
+                    if (auto *cur = gridList->currentItem())
+                    {
+                        prevSelectedId = cur->data(Qt::UserRole).toUInt();
+                    }
+                }
+            }
+        }
+
         if (!query.isEmpty())
         {
             if (searchAll)
@@ -189,7 +226,10 @@ namespace Soundux::Objects
                         sounds.emplace_back(sound);
                     }
                 }
-                std::sort(sounds.begin(), sounds.end(), [](const Sound &a, const Sound &b) { return a.name < b.name; });
+                std::sort(sounds.begin(), sounds.end(), [](const Sound &a, const Sound &b) {
+                    return QString::compare(QString::fromStdString(a.name), QString::fromStdString(b.name),
+                                            Qt::CaseInsensitive) < 0;
+                });
             }
             else
             {
@@ -273,6 +313,14 @@ namespace Soundux::Objects
                 item->setToolTip(c, tip);
             }
             item->setData(0, Qt::UserRole, static_cast<unsigned int>(sound.id));
+            if (prevSelectedId && sound.id == *prevSelectedId)
+            {
+                listTree->setCurrentItem(item);
+            }
+        }
+        if (sameContext && listTree->verticalScrollBar())
+        {
+            listTree->verticalScrollBar()->setValue(prevListScroll);
         }
 
         // Populate grid / launchpad view
@@ -289,6 +337,14 @@ namespace Soundux::Objects
             item->setTextAlignment(isLaunchpad ? Qt::AlignCenter : (Qt::AlignLeft | Qt::AlignVCenter));
             item->setSizeHint(isLaunchpad ? QSize(116, 88) : QSize(188, 72));
             item->setToolTip(buildSoundTooltip(sound, hk));
+            if (prevSelectedId && sound.id == *prevSelectedId)
+            {
+                gridList->setCurrentItem(item);
+            }
+        }
+        if (sameContext && gridList->verticalScrollBar())
+        {
+            gridList->verticalScrollBar()->setValue(prevGridScroll);
         }
 
         if (sounds.empty())
@@ -805,7 +861,7 @@ namespace Soundux::Objects
                            rebuildSounds();
                        });
         menu.addAction(QObject::tr("Set Hotkey..."), [this, sound] {
-            if (auto keys = promptHotkey(QString::fromStdString(sound.name), sound.hotkeys, mainWindow.get()))
+            if (auto keys = promptHotkey(QString::fromStdString(sound.name), sound.hotkeys, mainWindow.get(), sound.id))
             {
                 setHotkey(sound.id, *keys);
                 rebuildSounds();

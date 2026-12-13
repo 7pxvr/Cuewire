@@ -15,9 +15,11 @@ class QCheckBox;
 class QComboBox;
 class QDoubleSpinBox;
 class QGroupBox;
+class QHideEvent;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QSlider;
@@ -38,6 +40,7 @@ namespace Soundux::Objects
 
       private:
         QString targetName;
+        std::optional<std::uint32_t> targetSoundId;
         QLabel *promptLabel = nullptr;
         QWidget *keycapStrip = nullptr;
         QLabel *conflictLabel = nullptr;
@@ -52,7 +55,8 @@ namespace Soundux::Objects
         void closeEvent(QCloseEvent *event) override;
 
       public:
-        HotkeyDialog(const QString &targetLabel, const std::vector<int> &initialKeys, QWidget *parent = nullptr);
+        HotkeyDialog(const QString &targetLabel, const std::vector<int> &initialKeys, QWidget *parent = nullptr,
+                     std::optional<std::uint32_t> targetSoundId = std::nullopt);
         ~HotkeyDialog() override;
 
         void setRecordedKeys(const std::vector<int> &keys);
@@ -120,6 +124,7 @@ namespace Soundux::Objects
         QLabel *statusLabel = nullptr;
         bool busy = false;
         QString pendingTitle;
+        QString lastAutoFilledTitle;
 
         void setBusy(bool state, bool cancellable = false);
 
@@ -157,10 +162,15 @@ namespace Soundux::Objects
         QLabel *calibStatusLabel = nullptr;
         QTimer *calibAnimTimer = nullptr;
         int calibElapsedMs = 0;
+        std::uint64_t calibGeneration = 0;
         QWidget *diagDot = nullptr;
         QLabel *diagTitleLabel = nullptr;
         QLabel *diagSubLabel = nullptr;
         QLabel *diagMicBadge = nullptr;
+        QWidget *portalDot = nullptr;
+        QLabel *portalStatusLabel = nullptr;
+        QPushButton *registerPortalBtn = nullptr;
+        QPlainTextEdit *sysInfoText = nullptr;
         QCheckBox *tabHotkeysCheck = nullptr;
         QCheckBox *minimizeTrayCheck = nullptr;
         QCheckBox *deleteTrashCheck = nullptr;
@@ -170,10 +180,12 @@ namespace Soundux::Objects
 
         void syncFromGlobal();
         void refreshAudioDiagnostics();
+        void refreshPortalStatus();
         void applySetting(const std::function<void(Settings &)> &mutator);
 
       protected:
         void showEvent(QShowEvent *event) override;
+        void hideEvent(QHideEvent *event) override;
 
       public:
         SettingsDialog(QtWindow *owner, bool trayAvailable, QWidget *parent = nullptr);

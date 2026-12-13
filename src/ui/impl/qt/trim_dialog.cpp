@@ -182,12 +182,16 @@ namespace Soundux::Objects
         const int x = static_cast<int>(event->position().x());
         const int sx = msToX(startMs);
         const int ex = msToX(endMs);
-        if (std::abs(x - sx) <= 10)
+        const int leftEdge = 12;
+        const int rightEdge = std::max(leftEdge, width() - 12);
+        const bool startVisible = (sx >= leftEdge && sx <= rightEdge);
+        const bool endVisible = (ex >= leftEdge && ex <= rightEdge);
+        if (startVisible && std::abs(x - sx) <= 10)
         {
             dragTarget = DragTarget::Start;
             applyDragX(x);
         }
-        else if (std::abs(x - ex) <= 10)
+        else if (endVisible && std::abs(x - ex) <= 10)
         {
             dragTarget = DragTarget::End;
             applyDragX(x);
@@ -229,7 +233,11 @@ namespace Soundux::Objects
             const int x = static_cast<int>(event->position().x());
             const int sx = msToX(startMs);
             const int ex = msToX(endMs);
-            if (std::abs(x - sx) <= 10 || std::abs(x - ex) <= 10)
+            const int leftEdge = 12;
+            const int rightEdge = std::max(leftEdge, width() - 12);
+            const bool startVisible = (sx >= leftEdge && sx <= rightEdge);
+            const bool endVisible = (ex >= leftEdge && ex <= rightEdge);
+            if ((startVisible && std::abs(x - sx) <= 10) || (endVisible && std::abs(x - ex) <= 10))
             {
                 setCursor(Qt::SizeHorCursor);
             }
@@ -320,8 +328,10 @@ namespace Soundux::Objects
             return;
         }
 
-        const int startX = std::clamp(msToX(startMs), area.left(), area.right());
-        const int endX = std::clamp(msToX(endMs), area.left(), area.right());
+        const int rawStartX = msToX(startMs);
+        const int rawEndX = msToX(endMs);
+        const int startX = std::clamp(rawStartX, area.left(), area.right());
+        const int endX = std::clamp(rawEndX, area.left(), area.right());
 
         // Highlight active region
         QColor activeBg = palette().color(QPalette::Highlight);
@@ -403,8 +413,14 @@ namespace Soundux::Objects
             p.drawText(pill, Qt::AlignCenter, label);
         };
 
-        drawHandle(startX, QStringLiteral("S"), startMs, false);
-        drawHandle(endX, QStringLiteral("E"), endMs, true);
+        if (rawStartX >= area.left() && rawStartX <= area.right())
+        {
+            drawHandle(rawStartX, QStringLiteral("S"), startMs, false);
+        }
+        if (rawEndX >= area.left() && rawEndX <= area.right())
+        {
+            drawHandle(rawEndX, QStringLiteral("E"), endMs, true);
+        }
 
         // Draw live playhead
         if (playheadMs && *playheadMs >= static_cast<std::uint64_t>(vs) &&

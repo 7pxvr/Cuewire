@@ -224,7 +224,8 @@ namespace Soundux::Objects
         void stopAllPassthroughFromUi();
         std::vector<std::shared_ptr<IconPlaybackApp>> fetchPlaybackApps();
         std::optional<std::vector<int>> promptHotkey(const QString &label, const std::vector<int> &currentKeys,
-                                                     QWidget *parent = nullptr);
+                                                     QWidget *parent = nullptr,
+                                                     std::optional<std::uint32_t> targetSoundId = std::nullopt);
 
       protected:
         void onAllSoundsFinished() override;

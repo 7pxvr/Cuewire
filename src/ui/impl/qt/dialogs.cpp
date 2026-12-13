@@ -25,6 +25,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QScrollArea>
 #include <QShowEvent>
 #include <QSlider>
@@ -234,8 +235,9 @@ namespace Soundux::Objects
 
     // ======================== HotkeyDialog ========================
 
-    HotkeyDialog::HotkeyDialog(const QString &targetLabel, const std::vector<int> &initialKeys, QWidget *parent)
-        : QDialog(parent), targetName(targetLabel), currentKeys(initialKeys)
+    HotkeyDialog::HotkeyDialog(const QString &targetLabel, const std::vector<int> &initialKeys, QWidget *parent,
+                               std::optional<std::uint32_t> targetSoundId)
+        : QDialog(parent), targetName(targetLabel), targetSoundId(targetSoundId), currentKeys(initialKeys)
     {
         setWindowTitle(tr("Set Hotkey"));
         setModal(true);
@@ -293,6 +295,11 @@ namespace Soundux::Objects
             return;
         }
         const int key = event->key();
+        if (key == Qt::Key_Escape && event->modifiers() == Qt::NoModifier)
+        {
+            reject();
+            return;
+        }
         if (key != 0 && key != Qt::Key_unknown && Helpers::isWaylandSession())
         {
             Globals::gHotKeys.onKeyDown(key);
@@ -326,15 +333,19 @@ namespace Soundux::Objects
 
         QStringList conflicts;
         const auto checkGlobal = [&](const QString &label, const std::vector<int> &keys) {
-            if (label != targetName && !keys.empty() && Globals::gHotKeys.getKeySequence(keys) == seq)
+            if ((!targetSoundId && label == targetName) || keys.empty())
+            {
+                return;
+            }
+            if (Globals::gHotKeys.getKeySequence(keys) == seq)
             {
                 conflicts << label;
             }
         };
         checkGlobal(tr("Stop All Sounds"), Globals::gSettings.stopHotkey);
         checkGlobal(tr("Play Random Sound"), Globals::gSettings.randomHotkey);
-        if (!Helpers::isWaylandSession() && targetName != tr("Push-to-Talk") &&
-            targetName != tr("Push-to-Talk Keys"))
+        if (!Helpers::isWaylandSession() &&
+            (targetSoundId || (targetName != tr("Push-to-Talk") && targetName != tr("Push-to-Talk Keys"))))
         {
             checkGlobal(tr("Push-to-Talk"), Globals::gSettings.pushToTalkKeys);
         }
@@ -343,8 +354,12 @@ namespace Soundux::Objects
         {
             for (const auto &s : tab.sounds)
             {
+                if (targetSoundId && s.id == *targetSoundId)
+                {
+                    continue;
+                }
                 const QString sName = QString::fromStdString(s.name);
-                if (sName != targetName && !s.hotkeys.empty() && Globals::gHotKeys.getKeySequence(s.hotkeys) == seq)
+                if (!s.hotkeys.empty() && Globals::gHotKeys.getKeySequence(s.hotkeys) == seq)
                 {
                     conflicts << QStringLiteral("\"%1\" (%2)").arg(sName, QString::fromStdString(tab.name));
                 }
@@ -717,6 +732,21 @@ namespace Soundux::Objects
         btnRow->addWidget(closeBtn);
         layout->addLayout(btnRow);
 
+        connect(urlEdit, &QLineEdit::textChanged, this, [this](const QString &text) {
+            if (text.trimmed().isEmpty())
+            {
+                pendingTitle.clear();
+                if (filenameEdit && filenameEdit->text().trimmed() == lastAutoFilledTitle)
+                {
+                    filenameEdit->clear();
+                }
+                lastAutoFilledTitle.clear();
+                if (mediaInfoGroup)
+                {
+                    mediaInfoGroup->setVisible(false);
+                }
+            }
+        });
         connect(urlEdit, &QLineEdit::returnPressed, this, [this] {
             if (fetchButton && fetchButton->isEnabled())
             {
@@ -776,9 +806,11 @@ namespace Soundux::Objects
                         guard->infoMetaLabel->setVisible(!metaParts.isEmpty());
                         guard->mediaInfoGroup->setVisible(true);
 
-                        if (guard->filenameEdit->text().trimmed().isEmpty())
+                        const QString curName = guard->filenameEdit->text().trimmed();
+                        if (curName.isEmpty() || curName == guard->lastAutoFilledTitle)
                         {
                             guard->filenameEdit->setText(guard->pendingTitle);
+                            guard->lastAutoFilledTitle = guard->pendingTitle;
                         }
                     }
                     else
@@ -798,23 +830,40 @@ namespace Soundux::Objects
             }
             if (!targetTabCombo || !targetTabCombo->currentData().isValid())
             {
-                this->owner->showStatusMessage(tr("Add or select a folder tab first before downloading"), true);
+                const QString msg = tr("Add or select a folder tab first before downloading");
+                statusLabel->setText(msg);
+                statusLabel->setVisible(true);
+                this->owner->showStatusMessage(msg, true);
                 return;
             }
             const auto targetTabId = targetTabCombo->currentData().toUInt();
             auto tab = Globals::gData.getTab(targetTabId);
             if (!tab)
             {
-                this->owner->showStatusMessage(tr("Selected folder tab no longer exists"), true);
+                const QString msg = tr("Selected folder tab no longer exists");
+                statusLabel->setText(msg);
+                statusLabel->setVisible(true);
+                this->owner->showStatusMessage(msg, true);
                 refreshTargetTab();
+                return;
+            }
+
+            const QString startStr = startRangeEdit->text().trimmed();
+            const QString endStr = endRangeEdit->text().trimmed();
+            static const QRegularExpression tsRe(QStringLiteral("^([0-9]+:){0,2}[0-9]+(\\.[0-9]+)?$"));
+            if ((!startStr.isEmpty() && !tsRe.match(startStr).hasMatch()) ||
+                (!endStr.isEmpty() && !tsRe.match(endStr).hasMatch()))
+            {
+                statusLabel->setText(tr("Invalid clip range format (use SS or MM:SS, e.g. 00:12)"));
+                statusLabel->setVisible(true);
                 return;
             }
 
             YoutubeDl::DownloadOptions opts;
             opts.targetDir = tab->path;
             opts.customFilename = filenameEdit->text().trimmed().toStdString();
-            opts.startTime = startRangeEdit->text().trimmed().toStdString();
-            opts.endTime = endRangeEdit->text().trimmed().toStdString();
+            opts.startTime = startStr.toStdString();
+            opts.endTime = endStr.toStdString();
             const bool openTrim = openTrimCheck && openTrimCheck->isChecked();
 
             setBusy(true, true);
@@ -843,15 +892,21 @@ namespace Soundux::Objects
                     {
                         guard->setBusy(false);
                         guard->progressBar->setVisible(false);
-                        guard->statusLabel->setVisible(false);
                         if (ok)
                         {
+                            guard->statusLabel->setVisible(false);
                             guard->urlEdit->clear();
                             guard->filenameEdit->clear();
                             guard->startRangeEdit->clear();
                             guard->endRangeEdit->clear();
                             guard->mediaInfoGroup->setVisible(false);
                             guard->pendingTitle.clear();
+                            guard->lastAutoFilledTitle.clear();
+                        }
+                        else
+                        {
+                            guard->statusLabel->setText(QObject::tr("Download failed or cancelled — check URL or clip range"));
+                            guard->statusLabel->setVisible(true);
                         }
                     }
                     if (ok)
@@ -915,10 +970,10 @@ namespace Soundux::Objects
             targetTabCombo->addItem(QString::fromStdString(t.name), static_cast<unsigned int>(t.id));
         }
 
-        int idx = prevTab.isValid() ? targetTabCombo->findData(prevTab) : -1;
-        if (idx < 0)
+        int idx = targetTabCombo->findData(static_cast<unsigned int>(Globals::gSettings.selectedTab));
+        if (idx < 0 && prevTab.isValid())
         {
-            idx = targetTabCombo->findData(static_cast<unsigned int>(Globals::gSettings.selectedTab));
+            idx = targetTabCombo->findData(prevTab);
         }
         if (idx < 0 && targetTabCombo->count() > 0)
         {

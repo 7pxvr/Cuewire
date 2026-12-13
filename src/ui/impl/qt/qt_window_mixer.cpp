@@ -706,6 +706,10 @@ namespace Soundux::Objects
         }
         playingRows.clear();
         syncPassthroughRows();
+        if (passthroughDialog && passthroughDialog->isVisible())
+        {
+            passthroughDialog->refreshList();
+        }
         updateSoundPlayingIndicators();
     }
 

@@ -39,6 +39,7 @@ namespace Soundux
           protected:
             sxl::var_guard<std::map<std::uint32_t, std::uint32_t>> groupedSounds;
             sxl::var_guard<std::set<std::uint32_t>> ignoredRemoteIds;
+            sxl::var_guard<std::set<std::uint32_t>> localPreviewOverrideIds;
 
             struct
             {

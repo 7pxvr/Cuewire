@@ -36,7 +36,9 @@ namespace Soundux
             void stop();
             void shouldNotify(bool);
 #if defined(__linux__)
-            void refreshWaylandGlobalShortcuts();
+            void refreshWaylandGlobalShortcuts(bool forceRegisterDefaults = false);
+            bool isWaylandPortalAvailable() const;
+            std::size_t waylandRegisteredShortcutCount() const;
 #endif
 
             void triggerStopHotkey();

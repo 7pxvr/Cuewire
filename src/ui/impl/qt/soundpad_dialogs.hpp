@@ -178,11 +178,14 @@ namespace Soundux::Objects
         QString defaultSourceDesc;
         QProcess *process = nullptr;
         QTimer *elapsedTimer = nullptr;
+        QTimer *previewTimer = nullptr;
         std::uint64_t elapsedSec = 0;
         std::string targetTabPath;
         std::uint32_t targetTabId = 0;
         std::string lastRecordedPath;
+        std::optional<std::uint32_t> previewPlayingId;
         bool recording = false;
+        bool stopping = false;
         bool activeAppCapture = false;
         bool ffmpegAvailable = false;
 
@@ -193,6 +196,7 @@ namespace Soundux::Objects
         void updateTimerStyle();
         void startRecording();
         void stopRecording();
+        void stopPreview();
         void cleanupAppCapture();
         void openLastRecordingInTrim();
 

@@ -201,6 +201,25 @@ namespace Soundux::Objects
             timerLabel->setText(recording ? (QStringLiteral("● ") + timeStr) : timeStr);
         });
 
+        previewTimer = new QTimer(this);
+        previewTimer->setInterval(250);
+        connect(previewTimer, &QTimer::timeout, this, [this] {
+            if (!previewPlayingId)
+            {
+                previewTimer->stop();
+                return;
+            }
+            const auto playing = Globals::gAudio.getPlayingSounds();
+            const bool stillPlaying = std::any_of(playing.begin(), playing.end(),
+                                                  [id = *previewPlayingId](const PlayingSound &ps) {
+                                                      return ps.id == id;
+                                                  });
+            if (!stillPlaying)
+            {
+                stopPreview();
+            }
+        });
+
         connect(sourceModeGroup, &QButtonGroup::idClicked, this, [this](int) {
             updateSourceModeUi();
             updateControls();
@@ -218,6 +237,7 @@ namespace Soundux::Objects
         connect(process, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
                 [this](int exitCode, QProcess::ExitStatus status) {
                     recording = false;
+                    stopping = false;
                     elapsedTimer->stop();
                     cleanupAppCapture();
                     updateTimerStyle();
@@ -291,21 +311,51 @@ namespace Soundux::Objects
             {
                 return;
             }
+            if (previewPlayingId)
+            {
+                const auto playing = Globals::gAudio.getPlayingSounds();
+                const bool stillPlaying = std::any_of(playing.begin(), playing.end(),
+                                                      [id = *previewPlayingId](const PlayingSound &ps) {
+                                                          return ps.id == id;
+                                                      });
+                stopPreview();
+                if (stillPlaying)
+                {
+                    return;
+                }
+            }
             Sound preview;
             preview.path = lastRecordedPath;
             preview.name = std::filesystem::path(lastRecordedPath).stem().u8string();
-            Globals::gAudio.play(preview, std::nullopt, true);
+            if (auto ps = Globals::gAudio.play(preview, std::nullopt, true))
+            {
+                previewPlayingId = ps->id;
+                playLastBtn->setText(tr("Stop"));
+                playLastBtn->setIcon(QtUi::uiIcon(QStringLiteral("media-playback-stop")));
+                if (previewTimer)
+                {
+                    previewTimer->start();
+                }
+            }
         });
 
-        connect(trimLastBtn, &QPushButton::clicked, this, [this] { openLastRecordingInTrim(); });
+        connect(trimLastBtn, &QPushButton::clicked, this, [this] {
+            stopPreview();
+            openLastRecordingInTrim();
+        });
 
         connect(deleteLastBtn, &QPushButton::clicked, this, [this] {
             if (lastRecordedPath.empty())
             {
                 return;
             }
-            std::error_code ec;
-            std::filesystem::remove(lastRecordedPath, ec);
+            stopPreview();
+            const bool deleted = Helpers::deleteFile(lastRecordedPath, Globals::gSettings.deleteToTrash);
+            if (!deleted)
+            {
+                statusLabel->setText(tr("Failed to delete previous recording"));
+                return;
+            }
             lastRecordedPath.clear();
             postRecordFrame->setVisible(false);
             adjustSize();
@@ -318,6 +368,7 @@ namespace Soundux::Objects
 
         connect(closeBtn, &QPushButton::clicked, this, &QDialog::close);
         connect(this, &QDialog::rejected, this, [this] {
+            stopPreview();
             if (recording)
             {
                 stopRecording();
@@ -332,12 +383,31 @@ namespace Soundux::Objects
 
     RecorderDialog::~RecorderDialog()
     {
+        stopPreview();
         if (process)
         {
             process->disconnect(this);
         }
         stopRecording();
         cleanupAppCapture();
+    }
+
+    void RecorderDialog::stopPreview()
+    {
+        if (previewTimer)
+        {
+            previewTimer->stop();
+        }
+        if (previewPlayingId)
+        {
+            Globals::gAudio.stop(*previewPlayingId);
+            previewPlayingId.reset();
+        }
+        if (playLastBtn)
+        {
+            playLastBtn->setText(tr("Play"));
+            playLastBtn->setIcon(QtUi::uiIcon(QStringLiteral("media-playback-start")));
+        }
     }
 
     void RecorderDialog::cleanupAppCapture()
@@ -391,14 +461,10 @@ namespace Soundux::Objects
             targetTabCombo->addItem(QString::fromStdString(t.name), static_cast<unsigned int>(t.id));
         }
 
-        int idx = -1;
-        if (prevTab.isValid())
+        int idx = targetTabCombo->findData(static_cast<unsigned int>(Globals::gSettings.selectedTab));
+        if (idx < 0 && prevTab.isValid())
         {
             idx = targetTabCombo->findData(prevTab);
-        }
-        if (idx < 0)
-        {
-            idx = targetTabCombo->findData(static_cast<unsigned int>(Globals::gSettings.selectedTab));
         }
         if (idx < 0 && targetTabCombo->count() > 0)
         {
@@ -519,11 +585,32 @@ namespace Soundux::Objects
 
     void RecorderDialog::refresh()
     {
-        if (!recording)
+        if (!recording && !stopping)
         {
             populateSources();
             populateTargetTabs();
             updateSourceModeUi();
+            if (nameEdit)
+            {
+                const QString curName = nameEdit->text().trimmed();
+                if (curName.isEmpty() || curName.startsWith(QStringLiteral("Recording ")))
+                {
+                    nameEdit->setText(QStringLiteral("Recording %1")
+                                          .arg(QDateTime::currentDateTime().toString(
+                                              QStringLiteral("yyyy-MM-dd HH-mm-ss"))));
+                }
+            }
+            if (!lastRecordedPath.empty())
+            {
+                std::error_code ec;
+                if (!std::filesystem::exists(lastRecordedPath, ec) || ec)
+                {
+                    stopPreview();
+                    lastRecordedPath.clear();
+                    postRecordFrame->setVisible(false);
+                    adjustSize();
+                }
+            }
         }
         updateControls();
     }
@@ -551,35 +638,36 @@ namespace Soundux::Objects
     void RecorderDialog::updateControls()
     {
         const bool ffmpegOk = ffmpegAvailable;
+        const bool busy = recording || stopping;
         const bool hasTab = targetTabCombo && targetTabCombo->count() > 0 && targetTabCombo->currentData().isValid();
         const int mode = sourceModeGroup ? sourceModeGroup->checkedId() : 0;
         const bool sourceReady = (mode != 2) || (appList && appList->currentItem() != nullptr);
 
-        desktopSrcBtn->setEnabled(!recording && ffmpegOk);
-        micSrcBtn->setEnabled(!recording && ffmpegOk);
+        desktopSrcBtn->setEnabled(!busy && ffmpegOk);
+        micSrcBtn->setEnabled(!busy && ffmpegOk);
         const bool supportsApp =
 #if defined(__linux__)
             owner && Globals::gAudioBackend && Globals::gAudioBackend->supportsAppCapture();
 #else
             false;
 #endif
-        appSrcBtn->setEnabled(!recording && ffmpegOk && supportsApp);
+        appSrcBtn->setEnabled(!busy && ffmpegOk && supportsApp);
         if (appList)
         {
-            appList->setEnabled(!recording && ffmpegOk);
+            appList->setEnabled(!busy && ffmpegOk);
         }
         if (refreshSourcesBtn)
         {
-            refreshSourcesBtn->setEnabled(!recording && ffmpegOk);
+            refreshSourcesBtn->setEnabled(!busy && ffmpegOk);
         }
-        targetTabCombo->setEnabled(!recording && ffmpegOk && hasTab);
-        formatCombo->setEnabled(!recording && ffmpegOk);
-        nameEdit->setEnabled(!recording && ffmpegOk);
-        autoTrimCheck->setEnabled(!recording && ffmpegOk);
-        recordBtn->setEnabled(ffmpegOk && (recording || (hasTab && sourceReady)));
-        recordBtn->setText(recording ? tr("Stop Recording") : tr("Start Recording"));
+        targetTabCombo->setEnabled(!busy && ffmpegOk && hasTab);
+        formatCombo->setEnabled(!busy && ffmpegOk);
+        nameEdit->setEnabled(!busy && ffmpegOk);
+        autoTrimCheck->setEnabled(!busy && ffmpegOk);
+        recordBtn->setEnabled(ffmpegOk && !stopping && (recording || (hasTab && sourceReady)));
+        recordBtn->setText(stopping ? tr("Stopping...") : (recording ? tr("Stop Recording") : tr("Start Recording")));
         recordBtn->setIcon(QtUi::uiIcon(
-            recording ? QStringLiteral("media-playback-stop") : QStringLiteral("media-record")));
+            (recording || stopping) ? QStringLiteral("media-playback-stop") : QStringLiteral("media-record")));
 
         if (!ffmpegOk)
         {
@@ -601,6 +689,11 @@ namespace Soundux::Objects
 
     void RecorderDialog::startRecording()
     {
+        if (recording || stopping)
+        {
+            return;
+        }
+        stopPreview();
         if (!targetTabCombo || !targetTabCombo->currentData().isValid())
         {
             statusLabel->setText(tr("Select a folder tab first"));
@@ -728,6 +821,7 @@ namespace Soundux::Objects
         }
 
         recording = false;
+        stopping = true;
         elapsedTimer->stop();
         statusLabel->setText(tr("Stopping..."));
         process->write("q\n");
@@ -763,13 +857,15 @@ namespace Soundux::Objects
                 process->waitForFinished(1000);
             }
         }
+        stopping = false;
         cleanupAppCapture();
         updateTimerStyle();
     }
 
     void RecorderDialog::closeEvent(QCloseEvent *event)
     {
-        if (recording)
+        stopPreview();
+        if (recording || stopping)
         {
             hide();
             stopRecording();

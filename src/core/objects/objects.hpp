@@ -19,7 +19,7 @@ namespace Soundux
             bool isFavorite = false;
 
             std::vector<int> hotkeys;
-            std::uint64_t modifiedDate;
+            std::uint64_t modifiedDate = 0;
 
             std::optional<int> localVolume;
             std::optional<int> remoteVolume;

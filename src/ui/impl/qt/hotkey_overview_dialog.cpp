@@ -234,6 +234,10 @@ namespace Soundux::Objects
         std::map<QString, int> seqCounts;
         for (const auto &e : entries)
         {
+            if (e.kind == QLatin1String("ptt") && Helpers::isWaylandSession())
+            {
+                continue;
+            }
             if (!e.seq.isEmpty())
             {
                 seqCounts[e.seq]++;
@@ -244,7 +248,16 @@ namespace Soundux::Objects
         const bool showUnbound = showUnboundCheck->isChecked();
         const bool conflictsOnly = conflictsOnlyCheck && conflictsOnlyCheck->isChecked();
 
+        QString prevKind;
+        std::uint32_t prevSoundId = 0;
+        if (auto *cur = tree->currentItem())
+        {
+            prevKind = cur->data(0, Qt::UserRole).toString();
+            prevSoundId = cur->data(0, Qt::UserRole + 1).toUInt();
+        }
+
         tree->clear();
+        QTreeWidgetItem *restoredItem = nullptr;
         for (const auto &e : entries)
         {
             const bool isWaylandPtt = (e.kind == QLatin1String("ptt") && Helpers::isWaylandSession());
@@ -288,8 +301,16 @@ namespace Soundux::Objects
             }
             item->setData(0, Qt::UserRole, e.kind);
             item->setData(0, Qt::UserRole + 1, static_cast<unsigned int>(e.soundId));
+            if (!prevKind.isEmpty() && e.kind == prevKind && e.soundId == prevSoundId)
+            {
+                restoredItem = item;
+            }
         }
 
+        if (restoredItem)
+        {
+            tree->setCurrentItem(restoredItem);
+        }
         updateActionButtons();
     }
 
@@ -325,7 +346,9 @@ namespace Soundux::Objects
             current = sound->get().hotkeys;
         }
 
-        if (auto keys = owner->promptHotkey(item->text(0), current, this))
+        const std::optional<std::uint32_t> targetSoundId =
+            (kind == QLatin1String("sound")) ? std::optional<std::uint32_t>(soundId) : std::nullopt;
+        if (auto keys = owner->promptHotkey(item->text(0), current, this, targetSoundId))
         {
             if (kind == QLatin1String("sound"))
             {

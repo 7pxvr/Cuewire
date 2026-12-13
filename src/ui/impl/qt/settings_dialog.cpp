@@ -15,6 +15,7 @@
 #include <QFrame>
 #include <QGroupBox>
 #include <QHBoxLayout>
+#include <QHideEvent>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
@@ -341,6 +342,7 @@ namespace Soundux::Objects
             targetDbSpin->setSingleStep(1.0);
             targetDbSpin->setDecimals(1);
             targetDbSpin->setSuffix(QStringLiteral(" dB"));
+            targetDbSpin->setKeyboardTracking(false);
             targetDbSpin->setMinimumWidth(115);
 
             calibrateMicBtn = new QPushButton(tr("Calibrate from Mic (3s)..."), normGroup);
@@ -405,6 +407,32 @@ namespace Soundux::Objects
 
             if (isWayland)
             {
+                auto *portalGroup = new QGroupBox(tr("Wayland Global Shortcuts"), hotkeyScroll);
+                auto *portalLayout = new QVBoxLayout(portalGroup);
+                portalLayout->setSpacing(8);
+
+                auto *portalRow = new QHBoxLayout();
+                portalRow->setSpacing(8);
+                auto *pDot = new StatusDot(portalGroup);
+                portalDot = pDot;
+                portalStatusLabel = new QLabel(portalGroup);
+                portalStatusLabel->setWordWrap(true);
+                portalRow->addWidget(pDot, 0, Qt::AlignVCenter);
+                portalRow->addWidget(portalStatusLabel, 1);
+                portalLayout->addLayout(portalRow);
+
+                registerPortalBtn = new QPushButton(tr("Register in System Shortcuts..."), portalGroup);
+                portalLayout->addWidget(registerPortalBtn, 0, Qt::AlignLeft);
+
+                refreshPortalStatus();
+
+                connect(registerPortalBtn, &QPushButton::clicked, this, [this] {
+                    Globals::gHotKeys.refreshWaylandGlobalShortcuts(true);
+                    refreshPortalStatus();
+                });
+
+                hotkeyLayout->addWidget(portalGroup);
+
                 auto *wlFrame = new QFrame(hotkeyScroll);
                 wlFrame->setFrameShape(QFrame::StyledPanel);
                 auto *wlLayout = new QHBoxLayout(wlFrame);
@@ -467,20 +495,20 @@ namespace Soundux::Objects
 
             auto *sysGroup = new QGroupBox(tr("System Info"), aboutScroll);
             auto *sysLayout = new QVBoxLayout(sysGroup);
-            auto *sysText = new QPlainTextEdit(QString::fromStdString(SystemInfo::getSummary()), sysGroup);
-            sysText->setReadOnly(true);
-            QFont monoFont = sysText->font();
+            sysInfoText = new QPlainTextEdit(QString::fromStdString(SystemInfo::getSummary()), sysGroup);
+            sysInfoText->setReadOnly(true);
+            QFont monoFont = sysInfoText->font();
             monoFont.setStyleHint(QFont::Monospace);
             monoFont.setFamily(QStringLiteral("monospace"));
-            sysText->setFont(monoFont);
-            sysText->setMinimumHeight(210);
-            sysLayout->addWidget(sysText);
+            sysInfoText->setFont(monoFont);
+            sysInfoText->setMinimumHeight(210);
+            sysLayout->addWidget(sysInfoText);
             aboutLayout->addWidget(sysGroup, 1);
 
-            connect(copyBtn, &QPushButton::clicked, this, [this, sysText] {
-                if (auto *cb = QApplication::clipboard())
+            connect(copyBtn, &QPushButton::clicked, this, [this] {
+                if (auto *cb = QApplication::clipboard(); cb && sysInfoText)
                 {
-                    cb->setText(sysText->toPlainText());
+                    cb->setText(sysInfoText->toPlainText());
                     this->owner->showStatusMessage(tr("System info copied to clipboard"), false);
                 }
             });
@@ -569,6 +597,7 @@ namespace Soundux::Objects
             applySetting([v](Settings &s) { s.normalizeTargetDb = static_cast<float>(v); });
         });
         connect(calibrateMicBtn, &QPushButton::clicked, this, [this] {
+            const auto gen = ++calibGeneration;
             calibrateMicBtn->setEnabled(false);
             calibrateMicBtn->setText(tr("Listening (3s)... Speak normally"));
             calibElapsedMs = 0;
@@ -587,49 +616,43 @@ namespace Soundux::Objects
             }
             QPointer<SettingsDialog> guard(this);
             auto alive = this->owner ? this->owner->lifetimeToken() : nullptr;
-            std::thread([guard, alive, ownerPtr = this->owner] {
+            std::thread([guard, alive, gen, ownerPtr = this->owner] {
                 auto measured = Audio::measureMicLoudnessDb(3000);
                 if (alive && alive->load() && ownerPtr)
                 {
-                    ownerPtr->invokeOnMainThread([guard, alive, measured, ownerPtr] {
-                        if (!alive->load())
+                    ownerPtr->invokeOnMainThread([guard, alive, gen, measured, ownerPtr] {
+                        if (!alive->load() || !guard || guard->calibGeneration != gen)
                         {
                             return;
                         }
-                        if (guard)
+                        if (guard->calibAnimTimer)
                         {
-                            if (guard->calibAnimTimer)
-                            {
-                                guard->calibAnimTimer->stop();
-                            }
-                            if (guard->calibProgress)
-                            {
-                                guard->calibProgress->setVisible(false);
-                            }
-                            guard->calibrateMicBtn->setEnabled(true);
-                            guard->calibrateMicBtn->setText(tr("Calibrate from Mic (3s)..."));
+                            guard->calibAnimTimer->stop();
                         }
+                        if (guard->calibProgress)
+                        {
+                            guard->calibProgress->setVisible(false);
+                        }
+                        guard->calibrateMicBtn->setEnabled(true);
+                        guard->calibrateMicBtn->setText(tr("Calibrate from Mic (3s)..."));
                         if (measured)
                         {
                             auto next = Globals::gSettings;
                             next.normalizeVolume = true;
                             next.normalizeTargetDb = *measured;
                             ownerPtr->applySettingsFromUi(next);
-                            if (guard)
+                            guard->syncFromGlobal();
+                            if (guard->calibStatusLabel)
                             {
-                                guard->syncFromGlobal();
-                                if (guard->calibStatusLabel)
-                                {
-                                    guard->calibStatusLabel->setText(
-                                        tr("Calibrated: %1 dB").arg(*measured, 0, 'f', 1));
-                                }
+                                guard->calibStatusLabel->setText(
+                                    tr("Calibrated: %1 dB").arg(*measured, 0, 'f', 1));
                             }
                             ownerPtr->showStatusMessage(
                                 QObject::tr("Calibrated target loudness to %1 dB").arg(*measured, 0, 'f', 1), false);
                         }
                         else
                         {
-                            if (guard && guard->calibStatusLabel)
+                            if (guard->calibStatusLabel)
                             {
                                 guard->calibStatusLabel->setText(tr("No speech detected"));
                             }
@@ -743,6 +766,59 @@ namespace Soundux::Objects
     {
         QDialog::showEvent(event);
         refreshAudioDiagnostics();
+        refreshPortalStatus();
+    }
+
+    void SettingsDialog::hideEvent(QHideEvent *event)
+    {
+        ++calibGeneration;
+        if (calibAnimTimer && calibAnimTimer->isActive())
+        {
+            calibAnimTimer->stop();
+            if (calibProgress)
+            {
+                calibProgress->setVisible(false);
+            }
+            if (calibrateMicBtn)
+            {
+                calibrateMicBtn->setEnabled(true);
+                calibrateMicBtn->setText(tr("Calibrate from Mic (3s)..."));
+            }
+            if (calibStatusLabel)
+            {
+                calibStatusLabel->clear();
+            }
+        }
+        QDialog::hideEvent(event);
+    }
+
+    void SettingsDialog::refreshPortalStatus()
+    {
+        auto *dot = static_cast<StatusDot *>(portalDot);
+        if (!dot || !portalStatusLabel || !registerPortalBtn)
+        {
+            return;
+        }
+        const bool avail = Globals::gHotKeys.isWaylandPortalAvailable();
+        const auto count = Globals::gHotKeys.waylandRegisteredShortcutCount();
+        registerPortalBtn->setEnabled(avail);
+        if (!avail)
+        {
+            dot->setState(StatusDot::State::Warn);
+            portalStatusLabel->setText(tr("Global Shortcuts portal is not available on this Wayland compositor."));
+        }
+        else if (count > 0)
+        {
+            dot->setState(StatusDot::State::Ok);
+            portalStatusLabel->setText(
+                tr("Active (%1 shortcut(s) registered via XDG GlobalShortcuts portal).").arg(count));
+        }
+        else
+        {
+            dot->setState(StatusDot::State::Ok);
+            portalStatusLabel->setText(
+                tr("Portal available. Bind a hotkey above or register actions for your compositor."));
+        }
     }
 
     void SettingsDialog::refreshAudioDiagnostics()
@@ -855,6 +931,11 @@ namespace Soundux::Objects
     {
         syncFromGlobal();
         refreshAudioDiagnostics();
+        refreshPortalStatus();
+        if (sysInfoText)
+        {
+            sysInfoText->setPlainText(QString::fromStdString(SystemInfo::getSummary()));
+        }
     }
 
     void SettingsDialog::selectTab(int index)
@@ -874,7 +955,6 @@ namespace Soundux::Objects
         auto next = Globals::gSettings;
         mutator(next);
         owner->applySettingsFromUi(next);
-        syncFromGlobal();
     }
 } // namespace Soundux::Objects
 #endif

@@ -4,7 +4,9 @@
 #include <QDir>
 #include <QFile>
 #include <QGuiApplication>
+#include <QPainter>
 #include <QPalette>
+#include <QPixmap>
 #include <QStyleHints>
 #include <QWidget>
 #include <core/global/globals.hpp>
@@ -108,12 +110,35 @@ namespace Soundux::Objects::QtUi
         {
             return {};
         }
+        QIcon raw;
         std::error_code ec;
         if (std::filesystem::is_regular_file(iconSpec, ec))
         {
-            return QIcon(QString::fromStdString(iconSpec));
+            raw = QIcon(QString::fromStdString(iconSpec));
         }
-        return uiIcon(QString::fromStdString(iconSpec));
+        else
+        {
+            raw = uiIcon(QString::fromStdString(iconSpec));
+        }
+        if (raw.isNull())
+        {
+            return {};
+        }
+
+        constexpr int targetSize = 64;
+        QPixmap pm = raw.pixmap(targetSize, targetSize);
+        if (pm.isNull())
+        {
+            return raw;
+        }
+        QPixmap scaled = pm.scaled(targetSize, targetSize, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+        QPixmap canvas(targetSize, targetSize);
+        canvas.fill(Qt::transparent);
+        QPainter p(&canvas);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        p.drawPixmap((targetSize - scaled.width()) / 2, (targetSize - scaled.height()) / 2, scaled);
+        p.end();
+        return QIcon(canvas);
     }
 
     std::string trimWhitespace(std::string value)

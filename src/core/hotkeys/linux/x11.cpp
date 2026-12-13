@@ -165,7 +165,7 @@ namespace Objects
         }
     };
 
-    static std::string getPortalKeyName(int key)
+    static std::string getPortalKeyName(int key, bool shift)
     {
         if (key >= Qt::Key_A && key <= Qt::Key_Z)
         {
@@ -185,11 +185,13 @@ namespace Objects
             case Qt::Key_Escape:
                 return "Escape";
             case Qt::Key_Return:
-            case Qt::Key_Enter:
                 return "Return";
+            case Qt::Key_Enter:
+                return "KP_Enter";
             case Qt::Key_Backspace:
                 return "BackSpace";
             case Qt::Key_Tab:
+            case Qt::Key_Backtab:
                 return "Tab";
             case Qt::Key_Space:
                 return "space";
@@ -213,29 +215,61 @@ namespace Objects
                 return "Up";
             case Qt::Key_Down:
                 return "Down";
+            case Qt::Key_Clear:
+                return "KP_Begin";
             case Qt::Key_Minus:
+            case Qt::Key_Underscore:
                 return "minus";
             case Qt::Key_Plus:
-                return "plus";
+                return shift ? "equal" : "KP_Add";
             case Qt::Key_Equal:
                 return "equal";
+            case Qt::Key_Asterisk:
+                return shift ? "8" : "KP_Multiply";
+            case Qt::Key_Exclam:
+                return "1";
+            case Qt::Key_At:
+                return "2";
+            case Qt::Key_NumberSign:
+                return "3";
+            case Qt::Key_Dollar:
+                return "4";
+            case Qt::Key_Percent:
+                return "5";
+            case Qt::Key_AsciiCircum:
+                return "6";
+            case Qt::Key_Ampersand:
+                return "7";
+            case Qt::Key_ParenLeft:
+                return "9";
+            case Qt::Key_ParenRight:
+                return "0";
             case Qt::Key_Comma:
+            case Qt::Key_Less:
                 return "comma";
             case Qt::Key_Period:
+            case Qt::Key_Greater:
                 return "period";
             case Qt::Key_Slash:
+            case Qt::Key_Question:
                 return "slash";
             case Qt::Key_Backslash:
+            case Qt::Key_Bar:
                 return "backslash";
             case Qt::Key_Semicolon:
+            case Qt::Key_Colon:
                 return "semicolon";
             case Qt::Key_Apostrophe:
+            case Qt::Key_QuoteDbl:
                 return "apostrophe";
             case Qt::Key_BracketLeft:
+            case Qt::Key_BraceLeft:
                 return "bracketleft";
             case Qt::Key_BracketRight:
+            case Qt::Key_BraceRight:
                 return "bracketright";
             case Qt::Key_QuoteLeft:
+            case Qt::Key_AsciiTilde:
                 return "grave";
             default:
                 return "";
@@ -248,7 +282,7 @@ namespace Objects
         bool alt = false;
         bool shift = false;
         bool logo = false;
-        std::string keyName;
+        int mainKey = 0;
 
         for (const auto &key : keys)
         {
@@ -256,22 +290,23 @@ namespace Objects
             {
                 case Qt::Key_Control:
                     ctrl = true;
-                    continue;
+                    break;
                 case Qt::Key_Alt:
                     alt = true;
-                    continue;
+                    break;
                 case Qt::Key_Shift:
                     shift = true;
-                    continue;
+                    break;
                 case Qt::Key_Meta:
                     logo = true;
-                    continue;
+                    break;
                 default:
-                    keyName = getPortalKeyName(key);
+                    mainKey = key;
                     break;
             }
         }
 
+        const std::string keyName = mainKey != 0 ? getPortalKeyName(mainKey, shift) : std::string();
         if (keyName.empty())
         {
             return std::nullopt;
@@ -310,6 +345,7 @@ namespace Objects
         bool activationConnected = false;
         bool refreshing = false;
         bool pendingRefresh = false;
+        bool pendingForceRegister = false;
 
         static QString makeToken(const QString &prefix)
         {
@@ -448,7 +484,7 @@ namespace Objects
             closeSession();
         }
 
-        void refresh()
+        void refresh(bool forceRegisterDefaults = false)
         {
             if (!Helpers::isWaylandSession() || !QCoreApplication::instance() || !portalAvailable())
             {
@@ -458,43 +494,58 @@ namespace Objects
             if (refreshing)
             {
                 pendingRefresh = true;
+                pendingForceRegister = pendingForceRegister || forceRegisterDefaults;
                 return;
             }
 
             refreshing = true;
+            bool forceThisPass = forceRegisterDefaults;
             do
             {
                 pendingRefresh = false;
+                if (pendingForceRegister)
+                {
+                    forceThisPass = true;
+                    pendingForceRegister = false;
+                }
 
                 PortalShortcutList shortcuts;
                 std::map<QString, std::vector<int>> newActionKeys;
                 std::string signature;
 
                 auto addShortcut = [&](const QString &id, const std::string &description,
-                                       const std::vector<int> &keys) {
-                    if (keys.empty())
+                                       const std::vector<int> &keys, bool allowUnbound = false) {
+                    if (keys.empty() && !allowUnbound)
                     {
                         return;
                     }
 
                     QVariantMap properties;
                     properties.insert(QStringLiteral("description"), QString::fromStdString(description));
-                    if (auto trigger = getPortalTrigger(keys))
+                    if (!keys.empty())
                     {
-                        properties.insert(QStringLiteral("preferred_trigger"), QString::fromStdString(*trigger));
-                        signature += id.toStdString() + ":" + *trigger + ";";
+                        if (auto trigger = getPortalTrigger(keys))
+                        {
+                            properties.insert(QStringLiteral("preferred_trigger"), QString::fromStdString(*trigger));
+                            signature += id.toStdString() + ":" + *trigger + ";";
+                        }
+                        else
+                        {
+                            signature += id.toStdString() + ":;";
+                        }
                     }
                     else
                     {
-                        signature += id.toStdString() + ":;";
+                        signature += id.toStdString() + ":unbound;";
                     }
 
                     shortcuts.emplace_back(id, properties);
                     newActionKeys.emplace(id, keys);
                 };
 
-                addShortcut(QStringLiteral("stop"), "Stop all sounds", Globals::gSettings.stopHotkey);
-                addShortcut(QStringLiteral("random"), "Play random sound", Globals::gSettings.randomHotkey);
+                addShortcut(QStringLiteral("stop"), "Stop all sounds", Globals::gSettings.stopHotkey, forceThisPass);
+                addShortcut(QStringLiteral("random"), "Play random sound", Globals::gSettings.randomHotkey,
+                            forceThisPass);
 
                 {
                     auto scopedSounds = Globals::gSounds.scoped();
@@ -506,10 +557,12 @@ namespace Objects
                     }
                 }
 
-                if (signature == lastSignature)
+                if (!forceThisPass && signature == lastSignature)
                 {
+                    forceThisPass = false;
                     continue;
                 }
+                forceThisPass = false;
 
                 if (shortcuts.empty())
                 {
@@ -555,6 +608,16 @@ namespace Objects
                 }
             } while (pendingRefresh);
             refreshing = false;
+        }
+
+        std::size_t registeredCount() const
+        {
+            return actionKeys.size();
+        }
+
+        static bool isPortalAvailable()
+        {
+            return portalAvailable();
         }
 
       public slots:
@@ -652,8 +715,17 @@ namespace Objects
     {
         if (Helpers::isWaylandSession())
         {
-            Fancy::fancy.logTime().message()
-                << "Wayland session detected - X11 global hotkeys are disabled" << std::endl;
+            if (GlobalShortcutsPortal::isPortalAvailable())
+            {
+                Fancy::fancy.logTime().message()
+                    << "Wayland session detected - using XDG GlobalShortcuts portal" << std::endl;
+            }
+            else
+            {
+                Fancy::fancy.logTime().warning()
+                    << "Wayland session detected - XDG GlobalShortcuts portal is unavailable on this compositor"
+                    << std::endl;
+            }
             return;
         }
 
@@ -835,7 +907,7 @@ namespace Objects
         XFlush(display);
     }
 
-    void Hotkeys::refreshWaylandGlobalShortcuts()
+    void Hotkeys::refreshWaylandGlobalShortcuts(bool forceRegisterDefaults)
     {
         auto *app = QCoreApplication::instance();
         if (!Helpers::isWaylandSession() || !app)
@@ -846,7 +918,8 @@ namespace Objects
         if (QThread::currentThread() != app->thread())
         {
             QMetaObject::invokeMethod(
-                app, [this] { refreshWaylandGlobalShortcuts(); }, Qt::QueuedConnection);
+                app, [this, forceRegisterDefaults] { refreshWaylandGlobalShortcuts(forceRegisterDefaults); },
+                Qt::QueuedConnection);
             return;
         }
 
@@ -855,7 +928,17 @@ namespace Objects
             globalShortcutsPortal = std::make_unique<GlobalShortcutsPortal>(this);
         }
 
-        globalShortcutsPortal->refresh();
+        globalShortcutsPortal->refresh(forceRegisterDefaults);
+    }
+
+    bool Hotkeys::isWaylandPortalAvailable() const
+    {
+        return Helpers::isWaylandSession() && GlobalShortcutsPortal::isPortalAvailable();
+    }
+
+    std::size_t Hotkeys::waylandRegisteredShortcutCount() const
+    {
+        return globalShortcutsPortal ? globalShortcutsPortal->registeredCount() : 0;
     }
 } // namespace Objects
 } // namespace Soundux

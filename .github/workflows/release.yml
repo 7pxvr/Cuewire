@@ -105,8 +105,11 @@ jobs:
           TAG: ${{ needs.check-existing.outputs.tag }}
           PKG_PATH: ${{ steps.pkg.outputs.pkg_path }}
         run: |
-          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$PKG_PATH" --repo "${{ github.repository }}" --clobber
+          ASSET="$(basename "$PKG_PATH")"
+          if gh release view "$TAG" --repo "${{ github.repository }}" --json assets --jq '.assets[].name' 2>/dev/null | grep -Fxq "$ASSET"; then
+            echo "Release ${TAG} already contains ${ASSET}; skipping upload to preserve existing checksum."
+          elif gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$PKG_PATH" --repo "${{ github.repository }}"
           else
             gh release create "$TAG" "$PKG_PATH" \
               --repo "${{ github.repository }}" \

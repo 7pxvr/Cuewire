@@ -267,6 +267,13 @@ namespace Soundux::Objects
                 rtn.emplace_back(sound);
             }
 
+            auto toLowerName = [](const std::string &s) {
+                std::string out = s;
+                std::transform(out.begin(), out.end(), out.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                return out;
+            };
+
             switch (tab.sortMode)
             {
             case Enums::SortMode::ModifiedDate_Descending:
@@ -280,12 +287,14 @@ namespace Soundux::Objects
                 });
                 break;
             case Enums::SortMode::Alphabetical_Descending:
-                std::sort(rtn.begin(), rtn.end(),
-                          [](const auto &first, const auto &second) { return first.name > second.name; });
+                std::sort(rtn.begin(), rtn.end(), [&](const auto &first, const auto &second) {
+                    return toLowerName(first.name) > toLowerName(second.name);
+                });
                 break;
             case Enums::SortMode::Alphabetical_Ascending:
-                std::sort(rtn.begin(), rtn.end(),
-                          [](const auto &first, const auto &second) { return first.name < second.name; });
+                std::sort(rtn.begin(), rtn.end(), [&](const auto &first, const auto &second) {
+                    return toLowerName(first.name) < toLowerName(second.name);
+                });
                 break;
             case Enums::SortMode::Custom: {
                 std::unordered_map<std::string, std::size_t> oldIndexByPath;
@@ -303,7 +312,7 @@ namespace Soundux::Objects
                     }
                     if (itA != oldIndexByPath.end() || itB != oldIndexByPath.end())
                     {
-                        return itA != oldIndexByPath.end();
+                        return itA == oldIndexByPath.end();
                     }
                     return first.modifiedDate > second.modifiedDate;
                 });
@@ -439,6 +448,11 @@ namespace Soundux::Objects
                 auto playingSound = Globals::gAudio.play(*sound);
                 if (playingSound)
                 {
+                    if (modeOverride && *modeOverride == Enums::PlaybackMode::LocalOnly &&
+                        Globals::gSettings.playbackMode != Enums::PlaybackMode::LocalOnly)
+                    {
+                        localPreviewOverrideIds->insert(playingSound->id);
+                    }
                     return *playingSound;
                 }
                 Fancy::fancy.logTime().failure() << "Failed to play sound " << id << std::endl;
@@ -605,6 +619,11 @@ namespace Soundux::Objects
                 auto playingSound = Globals::gAudio.play(*sound);
                 if (playingSound)
                 {
+                    if (modeOverride && *modeOverride == Enums::PlaybackMode::LocalOnly &&
+                        Globals::gSettings.playbackMode != Enums::PlaybackMode::LocalOnly)
+                    {
+                        localPreviewOverrideIds->insert(playingSound->id);
+                    }
                     return *playingSound;
                 }
                 Fancy::fancy.logTime().failure() << "Failed to play sound " << id << std::endl;
@@ -775,6 +794,7 @@ namespace Soundux::Objects
     }
     bool Window::stopSound(const std::uint32_t &id)
     {
+        localPreviewOverrideIds->erase(id);
         auto remoteSoundId = findRemoteSoundId(groupedSounds, id);
         auto status = Globals::gAudio.stop(id);
         if (remoteSoundId)
@@ -808,9 +828,9 @@ namespace Soundux::Objects
     {
         Globals::gAudio.stopAll();
 
-        onAllSoundsFinished();
         groupedSounds->clear();
         ignoredRemoteIds->clear();
+        localPreviewOverrideIds->clear();
 
 #if defined(__linux__)
         if (Globals::gAudioBackend)
@@ -826,6 +846,7 @@ namespace Soundux::Objects
             }
         }
 #endif
+        onAllSoundsFinished();
     }
     std::optional<Sound> Window::setCustomLocalVolume(const std::uint32_t &id, const std::optional<int> &localVolume)
     {
@@ -1491,7 +1512,14 @@ namespace Soundux::Objects
             }
         }
 
-        if (!sound.isPreview && !wasRemote && Globals::gSettings.sequenceMode != Enums::SequenceMode::Single)
+        bool wasLocalPreviewOverride = false;
+        {
+            auto scopedPreview = localPreviewOverrideIds.scoped();
+            wasLocalPreviewOverride = (scopedPreview->erase(sound.id) > 0);
+        }
+
+        if (!sound.isPreview && !wasLocalPreviewOverride && !wasRemote &&
+            Globals::gSettings.sequenceMode != Enums::SequenceMode::Single)
         {
             std::vector<Sound> list;
             if (Globals::gData.isOnFavorites)
